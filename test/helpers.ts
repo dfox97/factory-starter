@@ -62,6 +62,8 @@ export function sandbox(t: TestContext, options: { steps: AgentStep[]; checks?: 
     const child = spawn(process.execPath, [join(root, "src/main.ts"), ...args, "--config", join(dir, "settings.ts")], {
       env: { ...process.env, GITHUB_TOKEN: "secret-token", SOME_OTHER_SECRET: "x" },
       stdio: ["ignore", "pipe", "pipe"],
+      timeout: 15_000, // A command that hangs should fail its test, not stall the suite.
+      killSignal: "SIGKILL",
     });
     children.push(child);
     let output = "";

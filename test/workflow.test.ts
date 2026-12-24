@@ -95,6 +95,14 @@ describe("workflow", { concurrency: true }, () => {
     assert.equal(s.git("diff", "--name-only", "main", s.inspect().run.branch), "hello.txt");
   });
 
+  it("keeps what a failed check left behind out of the fix", async (t) => {
+    const bad = { ...build, write: { "hello.txt": "wrong\n" } };
+    const s = sandbox(t, { steps: [plan, bad, build], checks: ["echo junk > junk.txt", "grep hello hello.txt"] });
+    const started = await s.factory("start", "T-1");
+    assert.equal(started.code, 0, started.output);
+    assert.equal(s.git("diff", "--name-only", "main", s.inspect().run.branch), "hello.txt");
+  });
+
   it("stops when the agent is blocked and passes on the answer", async (t) => {
     const blocked = { write: { "half.txt": "half" }, result: { outcome: "blocked", output: "Which greeting?", summary: "Stuck." } };
     const s = sandbox(t, { steps: [plan, blocked, build] });
