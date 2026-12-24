@@ -43,7 +43,7 @@ export function self(): ProcessRef {
 /**
  * Starts a program in its own process group, printing straight to a log file so its output
  * survives the factory dying. The program gets its input only after `onStarted` has saved the
- * PID: if the factory dies in between, the program sees empty input instead of running unseen.
+ * PID. If the factory dies in between, it sees empty input, and must take that as a sign to stop.
  */
 export async function launch(
   command: { file: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; input: string },
@@ -106,12 +106,16 @@ const SAFE_ENV = [
   "NODE_EXTRA_CA_CERTS", "NODE_USE_ENV_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
 ]; // prettier-ignore
 
-/** Agents and checks get an allowlist, so GitHub and tracker tokens never reach them. */
-export function safeEnv(extraPrefixes: string[] = []): NodeJS.ProcessEnv {
-  const allowed = [...SAFE_ENV, ...extraPrefixes];
+/** Agents and checks get an allowlist, so the factory's own tokens never reach them. */
+export function safeEnv(extra: string[] = []): NodeJS.ProcessEnv {
+  return pickEnv([...SAFE_ENV, ...extra]);
+}
+
+/** The variables with these names. A name ending in _ is a prefix. */
+export function pickEnv(names: string[]): NodeJS.ProcessEnv {
   return Object.fromEntries(
     Object.entries(process.env).filter(([name]) =>
-      allowed.some((entry) => (entry.endsWith("_") ? name.startsWith(entry) : name === entry)),
+      names.some((entry) => (entry.endsWith("_") ? name.startsWith(entry) : name === entry)),
     ),
   );
 }

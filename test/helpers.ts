@@ -10,6 +10,8 @@ const root = join(import.meta.dirname, "..");
 
 export type AgentStep = {
   write?: Record<string, string>;
+  /** Text of a file the agent reads, which ends up in its log. */
+  reads?: string;
   result?: { outcome?: string; output?: string; summary?: string };
   /** Exit without giving a result. */
   die?: boolean;
@@ -19,7 +21,10 @@ export type AgentStep = {
 type Call = { session: string; resumed: boolean; prompt: string; args: string[]; pid: number; env: string[] };
 
 /** A throwaway project, settings file and scripted agent, driven through the real command line. */
-export function sandbox(t: TestContext, options: { steps: AgentStep[]; checks?: string[]; approval?: boolean }) {
+export function sandbox(
+  t: TestContext,
+  options: { steps: AgentStep[]; checks?: string[]; approval?: boolean; config?: object; env?: Record<string, string>; limitMs?: number },
+) {
   const dir = mkdtempSync(join(tmpdir(), "factory-test-"));
   const agent = join(dir, "agent");
   const project = join(dir, "project");
@@ -55,14 +60,17 @@ export function sandbox(t: TestContext, options: { steps: AgentStep[]; checks?: 
         { stage: "draft-pr" },
       ],
     },
+    ...options.config,
   };
-  writeFileSync(join(dir, "settings.ts"), `export default ${JSON.stringify(config)};\n`);
+  const configure = (change: object) =>
+    writeFileSync(join(dir, "settings.ts"), `export default ${JSON.stringify({ ...config, ...change })};\n`);
+  configure({});
 
   const start = (...args: string[]) => {
     const child = spawn(process.execPath, [join(root, "src/main.ts"), ...args, "--config", join(dir, "settings.ts")], {
-      env: { ...process.env, GITHUB_TOKEN: "secret-token", SOME_OTHER_SECRET: "x" },
+      env: { ...process.env, GITHUB_TOKEN: "secret-token", SOME_OTHER_SECRET: "x", ...options.env },
       stdio: ["ignore", "pipe", "pipe"],
-      timeout: 15_000, // A command that hangs should fail its test, not stall the suite.
+      timeout: options.limitMs ?? 15_000, // A command that hangs should fail its test, not stall the suite.
       killSignal: "SIGKILL",
     });
     children.push(child);
@@ -88,6 +96,7 @@ export function sandbox(t: TestContext, options: { steps: AgentStep[]; checks?: 
   return {
     dir,
     git,
+    configure,
     calls,
     start,
     factory: (...args: string[]) => start(...args).done,

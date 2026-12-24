@@ -84,6 +84,11 @@ export class Workspace {
     await this.git(["clean", "--quiet", "-fd"]);
   }
 
+  /** Removes ignored files too, leaving only what would be delivered. */
+  async removeIgnored(): Promise<void> {
+    await this.git(["clean", "--quiet", "-fdx"]);
+  }
+
   /** Like restore, but keeps what is thrown away under refs/factory/discarded in case it is wanted. */
   async rollBack(commit: string): Promise<void> {
     const discarded = await this.checkpoint("Discarded by rollback");
@@ -101,8 +106,14 @@ export class Workspace {
     return this.git(["commit-tree", `${head}^{tree}`, "-p", base, "-m", message], identity);
   }
 
+  /** Replaces what this run pushed before, for example before a rollback, but never anyone else's work. */
   async push(remote: { url: string; env?: Record<string, string> }, commit: string, branch: string): Promise<void> {
-    await this.git(["push", "--quiet", remote.url, `${commit}:refs/heads/${branch}`], remote.env);
+    const ref = `refs/heads/${branch}`;
+    const [there = ""] = (await this.git(["ls-remote", remote.url, ref], remote.env)).split("\t");
+    // Nothing is ever fetched, so a commit this repository does not have was made by someone else.
+    const known = !there || (await this.git(["cat-file", "-e", there]).then(() => true, () => false)); // prettier-ignore
+    if (!known) throw new Problem(`Someone else has changed the branch ${branch}, so it was left alone.`);
+    await this.git(["push", "--quiet", `--force-with-lease=${ref}:${there}`, remote.url, `${commit}:${ref}`], remote.env);
   }
 }
 

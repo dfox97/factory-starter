@@ -21,6 +21,28 @@ export interface CodeHost {
   openDraft(change: { branch: string; title: string; body: string }): Promise<{ url: string }>;
 }
 
+/** One run's own copy of the code, and somewhere to work on it. */
+export type Place = { id: string; files: string };
+
+/** `env` names the variables a program needs from this machine. A name ending in _ is a prefix. */
+export type Program = { file: string; args: string[]; input: string; env: string[] };
+export type Command = { file: string; args: string[]; input: string; env: NodeJS.ProcessEnv };
+
+/** Where agents and checks run. The factory itself, Git and delivery always stay on this machine. */
+export interface Environment {
+  /** Whether programs come from this machine, so `doctor` can check them here. */
+  onThisMachine: boolean;
+  doctor(): Promise<Check[]>;
+  /** Makes it ready, with nothing from an earlier stage still running. Safe to repeat. */
+  start(place: Place): Promise<void>;
+  /** What to run on this machine so that the program runs there. Must not show credentials in `args`. */
+  command(place: Place, program: Program): Command;
+  /** Stops everything `command` started there, and only returns once it is confirmed. */
+  stop(place: Place): Promise<void>;
+  /** The run is over. The files are kept. */
+  remove(place: Place): Promise<void>;
+}
+
 /** `read` stages may look at the code but not change it. */
 export type Access = "read" | "write";
 
@@ -53,7 +75,7 @@ export interface Agent {
   command(task: AgentTask): { file: string; args: string[] };
   /** Reads everything the process printed, which may stop mid-line if it was killed. */
   parse(log: string): AgentReport;
-  /** Prefixes of environment variables the agent needs. Everything else is withheld. */
+  /** The environment variables the agent needs. Everything else is withheld. A name ending in _ is a prefix. */
   env: string[];
 }
 

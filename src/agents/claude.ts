@@ -10,14 +10,21 @@ export type ClaudeOptions = {
   allow?: string[];
   /** Which Claude Code settings to load. Add "user" if your login or provider is set up there. */
   settingSources?: ("user" | "project" | "local")[];
+  /** More environment variables to pass to the agent. Commands it runs can read them too. */
+  env?: string[];
   /** Path to Claude Code, if `claude` is not on your PATH. */
   command?: string;
 };
 
 export function claude(options: ClaudeOptions): Agent {
   const file = options.command ?? "claude";
-  // Includes Bedrock and Vertex credentials, which Claude Code needs if you use those providers.
-  const env = ["ANTHROPIC_", "CLAUDE_", "AWS_", "GOOGLE_", "CLOUD_ML_", "VERTEX_"];
+  // Cloud credentials are only passed when these switches say Claude Code gets its models from there.
+  const env = [
+    "ANTHROPIC_", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
+    ...(process.env.CLAUDE_CODE_USE_BEDROCK ? ["CLAUDE_CODE_USE_BEDROCK", "AWS_"] : []),
+    ...(process.env.CLAUDE_CODE_USE_VERTEX ? ["CLAUDE_CODE_USE_VERTEX", "GOOGLE_", "CLOUD_ML_", "VERTEX_"] : []),
+    ...(options.env ?? []),
+  ]; // prettier-ignore
   return {
     env,
 
@@ -39,7 +46,6 @@ export function claude(options: ClaudeOptions): Agent {
 
     parse(log) {
       const report: AgentReport = {};
-      if (log.includes("No conversation found with session ID")) report.sessionMissing = true;
       let lastText = "";
       for (const line of log.split("\n")) {
         let event: Record<string, unknown>;
@@ -55,6 +61,8 @@ export function claude(options: ClaudeOptions): Agent {
         if (!report.result) report.error = describe(event);
       }
       if (!report.result) report.error ??= lastText.slice(0, 500) || "It stopped without giving a result.";
+      // Only the error counts. The rest of the log includes files the agent read, which may say this too.
+      if (report.error?.includes("No conversation found with session ID")) report.sessionMissing = true;
       return report;
     },
 

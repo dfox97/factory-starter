@@ -27,7 +27,7 @@ export type Step = {
   run_id: string;
   position: number;
   stage: string;
-  settings: { approval: boolean; agent?: unknown; fixWith?: string; maxFixes: number };
+  settings: { approval: boolean; agent?: unknown; checks: string[]; fixWith?: string; maxFixes: number };
   status: StepStatus;
   /** Saved before the agent starts, so it can always be resumed. */
   session_id: string | null;

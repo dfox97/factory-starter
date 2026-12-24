@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
+import { join } from "node:path";
 import { before, describe, it, type TestContext } from "node:test";
 import { github } from "../src/codehosts/github.ts";
+import { build, plan, sandbox } from "./helpers.ts";
 
 const TOKEN = "secret-token";
 type Request = { method: string; url: string; body: Record<string, unknown> | undefined };
@@ -25,7 +28,8 @@ async function server(t: TestContext, options: { pulls?: object[]; create?: (pul
   });
   await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
   t.after(() => http.close());
-  return { requests, host: github({ repository: "o/r", apiUrl: `http://127.0.0.1:${(http.address() as AddressInfo).port}` }) };
+  const apiUrl = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+  return { requests, apiUrl, host: github({ repository: "o/r", apiUrl }) };
 }
 
 const change = { branch: "factory/t-1", title: "T-1: Title", body: "Body" };
@@ -63,6 +67,37 @@ describe("GitHub", () => {
     await assert.rejects(refused.host.openDraft(change), /Drafts not supported/);
     const closed = await server(t, { pulls: [pull("closed")] });
     await assert.rejects(closed.host.openDraft(change), /was closed/);
+  });
+
+  /** A run whose branch was pushed to a real repository, but whose draft was refused. */
+  async function refused(t: TestContext) {
+    let answer: [number, object] = [403, { message: "Resource not accessible" }];
+    const { apiUrl } = await server(t, { create: () => answer });
+    const s = sandbox(t, { steps: [plan, build] });
+    const remote = join(s.dir, "o/r.git");
+    execFileSync("git", ["clone", "-q", "--bare", join(s.dir, "project"), remote]);
+    s.configure({ codeHost: { use: "github", repository: "o/r", url: `file://${s.dir}`, apiUrl } });
+    assert.match((await s.factory("start", "T-1")).output, /Resource not accessible/);
+    answer = [201, { html_url: "https://example.com/pull/1" }];
+    const { branch } = s.inspect().run;
+    const git = (...args: string[]) => s.git("--git-dir", remote, ...args);
+    return { s, git, branch, pushed: git("rev-parse", branch) };
+  }
+
+  it("can roll back and deliver again after the branch was already pushed", async (t) => {
+    const { s, git, branch } = await refused(t);
+    await new Promise((resolve) => setTimeout(resolve, 1_000)); // So the new commit has a new date.
+    const rolled = await s.factory("rollback", "T-1");
+    assert.equal(rolled.code, 0, rolled.output);
+    assert.equal(git("rev-list", "--count", `main..${branch}`), "1");
+  });
+
+  it("does not overwrite work someone else added to the branch", async (t) => {
+    const { s, git, branch, pushed } = await refused(t);
+    const theirs = git("commit-tree", `${pushed}^{tree}`, "-p", pushed, "-m", "Theirs");
+    git("update-ref", `refs/heads/${branch}`, theirs);
+    assert.match((await s.factory("rollback", "T-1")).output, /someone else/i);
+    assert.equal(git("rev-parse", branch), theirs);
   });
 
   it("reports in doctor whether the token can push", async (t) => {

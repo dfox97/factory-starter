@@ -1,5 +1,5 @@
 import { mkdir, access, constants } from "node:fs/promises";
-import { createAgent, createCodeHost, createTracker, stageAgent, type Loaded } from "./config.ts";
+import { createAgent, createCodeHost, createEnvironment, createTracker, stageAgent, type Loaded } from "./config.ts";
 import { git, hasIdentity } from "./git.ts";
 import type { Check } from "./types.ts";
 
@@ -7,11 +7,15 @@ export async function doctor({ config, context }: Loaded): Promise<Check[]> {
   const major = Number(process.versions.node.split(".")[0]);
   const choices = [config.agent, ...Object.values(config.workflows).flat().map((s) => stageAgent(config.agent, s.agent))];
   const programs = new Map(choices.map((c) => [`${c.use}:${"command" in c ? c.command : ""}`, c]));
+  const environment = createEnvironment(config.runIn);
   const results = await Promise.all([
     [{ name: "Node", ok: major >= 24, detail: `${process.version}${major >= 24 ? "" : ", needs 24 or newer"}` }],
     checkGit(),
     checkData(context.dataDir),
-    ...[...programs.values()].map((choice) => createAgent(choice, context).doctor()),
+    environment.doctor(),
+    ...(environment.onThisMachine
+      ? [...programs.values()].map((choice) => createAgent(choice, context).doctor())
+      : [[{ name: "Agent", ok: true, detail: "Not checked here. It runs inside the environment, and a run will say if it cannot" }]]),
     createTracker(config.tracker, context).doctor(),
     createCodeHost(config.codeHost, context).doctor(),
   ]);

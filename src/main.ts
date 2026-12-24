@@ -16,6 +16,8 @@ const HELP = `Usage: ./factory <command>
 When a run is waiting for you:
   approve <run>                Accept the stage and carry on
   retry <run>                  Run the stage again    --note "what to change"
+                               After failed checks, a note goes to the agent;
+                               without one, only the checks run again
   rollback <run>               Undo the stage's code changes and start it afresh
                                --to <stage>  --note "what to do differently"
   cancel <run>                 Stop for good, keeping the files

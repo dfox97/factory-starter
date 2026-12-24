@@ -1,9 +1,12 @@
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { agents, codeHosts, trackers, type AgentChoice, type CodeHostChoice, type TrackerChoice } from "./adapters.ts";
+import {
+  agents, codeHosts, environments, trackers,
+  type AgentChoice, type CodeHostChoice, type EnvironmentChoice, type TrackerChoice,
+} from "./adapters.ts"; // prettier-ignore
 import { loadStage } from "./stages.ts";
-import { Problem, type Agent, type CodeHost, type Context, type Tracker } from "./types.ts";
+import { Problem, type Agent, type CodeHost, type Context, type Environment, type Tracker } from "./types.ts";
 
 export type StageConfig = {
   /** "check", "draft-pr", or the name of a Markdown file in stages/. */
@@ -26,7 +29,9 @@ export type Config = {
   agent: AgentChoice;
   tracker: TrackerChoice;
   codeHost: CodeHostChoice;
-  /** Run in order, without credentials. All must succeed. */
+  /** Where agents and checks run. Default: directly on this machine. */
+  runIn?: EnvironmentChoice;
+  /** Run in order, without credentials or ignored files such as node_modules. All must succeed. */
   checks: string[];
   /** The longest any one stage may run. */
   timeoutMinutes: number;
@@ -55,6 +60,7 @@ function validate({ config, stagesDir }: Loaded): void {
   pick(agents, config.agent.use, "agent");
   pick(trackers, config.tracker.use, "tracker");
   pick(codeHosts, config.codeHost.use, "codeHost");
+  createEnvironment(config.runIn);
   if (!config.checks.length) throw new Problem("Settings: list at least one command in checks.");
   if (!(config.timeoutMinutes > 0)) throw new Problem("Settings: timeoutMinutes must be above 0.");
   if (!Object.keys(config.workflows).length) throw new Problem("Settings: define at least one workflow.");
@@ -103,6 +109,10 @@ export function createTracker(choice: TrackerChoice, context: Context): Tracker 
 }
 export function createCodeHost(choice: CodeHostChoice, context: Context): CodeHost {
   return (pick(codeHosts, choice.use, "codeHost") as Factory<CodeHost>)(choice, context);
+}
+
+export function createEnvironment(choice: EnvironmentChoice = { use: "host" }): Environment {
+  return (pick(environments, choice.use, "runIn") as (options: object) => Environment)(choice);
 }
 
 /** Overrides build on the main agent, unless the stage uses a different one. */

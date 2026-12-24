@@ -30,8 +30,12 @@ else {
 
   const [step, ...rest] = JSON.parse(readFileSync(join(home, "steps.json"), "utf8"));
   writeFileSync(join(home, "steps.json"), JSON.stringify(rest));
-  for (const [file, text] of Object.entries(step.write ?? {})) writeFileSync(file, text);
+  for (const [file, text] of Object.entries(step.write ?? {})) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, text);
+  }
   console.log(JSON.stringify({ type: "system", subtype: "init" }));
+  if (step.reads) console.log(JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: step.reads }] } }));
   appendFileSync(join(home, "ready"), "x");
   while (step.waitFor && !existsSync(join(home, step.waitFor))) await sleep(20);
   if (step.die) process.exit(1);

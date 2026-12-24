@@ -114,17 +114,48 @@ describe("recovery", { concurrency: true }, () => {
     assert.equal(s.calls().length, 2, "it was not resumed");
   });
 
-  it("runs interrupted checks again", async (t) => {
-    // The first time, the check hangs. The marker is beside the workspace, inside the sandbox.
-    const s = sandbox(t, { steps: [plan, build], checks: ["test -f ../tried || (touch ../tried; sleep 30)"] });
+  it("does not mistake something the agent read for a missing session", async (t) => {
+    const dies = { reads: "No conversation found with session ID: 1", die: true };
+    const s = sandbox(t, { steps: [plan, dies, dies, dies, dies] });
+    assert.match((await s.factory("start", "T-1")).output, /stopped twice without finishing/);
+    const [, first, second, ...more] = s.calls();
+    assert.equal(second!.session, first!.session);
+    assert.deepEqual(more, [], "it does not keep starting agents");
+  });
+
+  // The first time, these checks leave files behind and hang. The marker is beside the workspace.
+  const messy = ["test -f ../tried || (echo junk > junk.txt; echo edited > readme.txt; touch ../tried; sleep 30)"];
+  const hanging = (s: ReturnType<typeof sandbox>) => until(() => existsSync(join(s.inspect().files, "../tried")));
+
+  it("runs interrupted checks again, without what they left behind", async (t) => {
+    const s = sandbox(t, { steps: [plan, build], checks: messy });
     const { child, done } = s.start("start", "T-1");
     await s.agentReady(2);
-    await until(() => existsSync(join(s.inspect().files, "../tried")));
+    await hanging(s);
     child.kill("SIGKILL");
     process.kill(-s.inspect().steps[2]!.pid!, "SIGKILL");
     await done;
     const resumed = await s.factory("resume", "T-1");
     assert.equal(resumed.code, 0, resumed.output);
-    assert.equal(s.inspect().run.status, "completed");
+    assert.equal(s.git("diff", "--name-only", "main", s.inspect().run.branch), "hello.txt");
+  });
+
+  it("leaves nothing behind when checks are paused", async (t) => {
+    const s = sandbox(t, { steps: [plan, build], checks: messy });
+    const { child, done } = s.start("start", "T-1");
+    await s.agentReady(2);
+    await hanging(s);
+    child.kill("SIGINT");
+    assert.match((await done).output, /is paused/);
+    assert.equal((await s.factory("resume", "T-1")).code, 0);
+    assert.equal(s.git("diff", "--name-only", "main", s.inspect().run.branch), "hello.txt");
+  });
+
+  it("leaves nothing behind when checks take too long, and can run just the checks again", async (t) => {
+    const s = sandbox(t, { steps: [plan, build], checks: messy, config: { timeoutMinutes: 0.03 } });
+    assert.match((await s.factory("start", "T-1")).output, /ran for more than/);
+    assert.equal((await s.factory("retry", "T-1")).code, 0);
+    assert.equal(s.calls().length, 2, "the agent was not asked to fix anything");
+    assert.equal(s.git("diff", "--name-only", "main", s.inspect().run.branch), "hello.txt");
   });
 });

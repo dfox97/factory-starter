@@ -2,14 +2,14 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
-  createAgent, createCodeHost, createTracker, isBuiltIn, stageAgent, type Loaded,
+  createAgent, createCodeHost, createEnvironment, createTracker, isBuiltIn, stageAgent, type Loaded,
 } from "./config.ts"; // prettier-ignore
 import type { AgentChoice } from "./adapters.ts";
 import { Workspace } from "./git.ts";
-import { launch, safeEnv, stop, waitForExit, type ProcessRef } from "./process.ts";
+import { launch, stop, waitForExit, type ProcessRef } from "./process.ts";
 import { loadStage, newPrompt, resumePrompt } from "./stages.ts";
 import { Store, type Run, type Step } from "./store.ts";
-import { Problem, type AgentReport } from "./types.ts";
+import { Problem, type AgentReport, type Command, type Environment, type Place, type Program } from "./types.ts";
 
 /** Ends the current pass because the run was cancelled or paused, not because something failed. */
 class Halted extends Error {}
@@ -20,11 +20,13 @@ const FAILURE_FOR_PEOPLE = 2_000;
 export class Engine {
   readonly store: Store;
   private readonly loaded: Loaded;
+  private readonly environment: Environment;
   private readonly say: (message: string) => void;
   private pausing = false;
 
   constructor(loaded: Loaded, store: Store, say: (message: string) => void) {
     this.loaded = loaded;
+    this.environment = createEnvironment(loaded.config.runIn);
     this.store = store;
     this.say = say;
   }
@@ -46,6 +48,7 @@ export class Engine {
         stage: step.stage,
         settings: {
           approval: step.approval ?? false,
+          checks: config.checks,
           maxFixes: step.maxFixes ?? 2,
           ...(step.fixWith ? { fixWith: step.fixWith } : {}),
           ...(isBuiltIn(step.stage) ? {} : { agent: stageAgent(config.agent, step.agent) }),
@@ -70,19 +73,22 @@ export class Engine {
     });
   }
 
-  /** Runs the current stage again in the same session, keeping the files as they are. */
+  /**
+   * Runs the current stage again in the same session, keeping the files as they are. After failed
+   * checks, a note goes to the agent that fixes them. Without one, only the checks run again.
+   */
   async retry(id: string, note?: string): Promise<Run> {
     return this.change(id, ["awaiting_approval", "needs_attention"], (run, step) => {
       if (run.status === "awaiting_approval" && !note)
         throw new Problem("Say what to change, for example: --note \"Use the existing helper\"");
       this.store.record(run, "decision", `Retry${note ? `: ${note}` : ""}`, step);
-      const fixer = this.fixer(step);
+      const fixer = note ? this.fixer(step) : undefined;
       if (fixer) {
         const guidance = [note, step.note].filter(Boolean).join("\n\n");
         this.store.updateStep(fixer, { status: "pending", interruptions: 0, note: guidance });
         this.store.updateStep(step, { status: "pending", fixes: 0, note: null });
       } else {
-        this.store.updateStep(step, { status: "pending", interruptions: 0, note: note ?? null });
+        this.store.updateStep(step, { status: "pending", interruptions: 0, fixes: 0, note: note ?? null });
       }
     });
   }
@@ -130,6 +136,7 @@ export class Engine {
     const running = this.store.steps(run.id).find((s) => s.status === "running");
     const process = running && processOf(running);
     if (process) await stop(process);
+    await this.tidy(run);
     return this.store.run(run.id);
   }
 
@@ -175,7 +182,8 @@ export class Engine {
           else if (step.stage === "draft-pr") await this.deliver(run, step);
           else await this.runAgent(run, step);
         } catch (error) {
-          if (error instanceof Halted) {
+          // Ctrl+C also reaches short commands such as Git, so their failing is part of pausing.
+          if (error instanceof Halted || (this.pausing && error instanceof Problem)) {
             if (this.pausing && step?.status === "running") this.store.updateStep(step, { status: "pending", pid: null });
             return this.store.run(id);
           }
@@ -184,6 +192,8 @@ export class Engine {
         }
       }
     } finally {
+      const run = this.store.run(id);
+      if (run.status === "completed" || run.status === "cancelled") await this.tidy(run);
       this.store.release(id);
     }
   }
@@ -192,7 +202,12 @@ export class Engine {
     this.say("Copying the code");
     const { config, context } = this.loaded;
     const remote = createCodeHost(config.codeHost, context).remote();
-    const base = await this.workspace(run.id).prepare(remote, run.branch);
+    const workspace = this.workspace(run.id);
+    await this.environment.remove(this.place(run.id)); // Left over if this was interrupted before.
+    const base = await workspace.prepare(remote, run.branch);
+    if (!this.environment.onThisMachine) this.say("Preparing the environment. The first time can take a few minutes");
+    await this.environment.start(this.place(run.id));
+    await workspace.restore(base); // Its setup may have changed files.
     this.store.updateRun(run.id, { base });
   }
 
@@ -211,7 +226,7 @@ export class Engine {
       this.say(`${resume ? "Resuming" : "Starting"} ${step.stage}`);
       await this.launch(run, step, sessionId, {
         ...agent.command({ sessionId, resume, access: stage.access }),
-        env: safeEnv(agent.env),
+        env: agent.env,
         input: resume ? resumePrompt(step.note) : newPrompt(this.loaded.stagesDir, stage, documents, step.note),
       });
     };
@@ -219,13 +234,15 @@ export class Engine {
     // A stage already marked running was left behind by a crash. Its agent may even have finished.
     if (step.status !== "running") await begin();
     let report: AgentReport;
+    let replaced = false;
     for (;;) {
       await this.settle(run, step);
       report = agent.parse(this.readLog(step));
       if (report.sessionId && report.sessionId !== step.session_id)
         this.store.updateStep(step, { session_id: report.sessionId });
       if (report.result) break;
-      if (report.sessionMissing) {
+      if (report.sessionMissing && !replaced) {
+        replaced = true;
         this.store.updateStep(step, { session_id: null });
       } else if (step.interruptions > 0) {
         throw new Problem(`The agent stopped twice without finishing. ${report.error ?? ""}`.trim());
@@ -251,35 +268,38 @@ export class Engine {
 
   private async check(run: Run, step: Step): Promise<void> {
     const workspace = this.workspace(run.id);
+    const { checks } = step.settings;
     const exitFile = () => `${this.logPath(step)}.exit`;
     const begin = async () => {
       // Whatever is checked is exactly what gets delivered, including edits a person made by hand.
       const commit = await workspace.checkpoint("Before checks");
+      await workspace.removeIgnored();
       this.store.updateStep(step, { commit_id: commit });
-      const script = this.loaded.config.checks.map((c) => `echo ${quote(`$ ${c}`)} && (\n${c}\n)`).join(" && ");
-      this.say(`Running checks: ${this.loaded.config.checks.join(", ")}`);
-      await this.launch(run, step, null, {
+      const script = checks.map((c) => `echo ${quote(`$ ${c}`)} && (\n${c}\n)`).join(" && ");
+      this.say(`Running checks: ${checks.join(", ")}`);
+      await this.launch(run, step, null, { file: "sh", args: ["-c", script], env: [], input: "" }, (command) => ({
+        ...command,
         file: "sh",
-        args: ["-c", `{ ${script}; }; echo $? > "$0"`],
-        env: safeEnv(),
-        input: "",
-      }, exitFile); // prettier-ignore
+        // Waits to be told to go, so it cannot run unseen, and saves the result where a restart can find it.
+        args: ["-c", 'read -r go || exit 1; "$@"; echo $? > "$0"', exitFile(), command.file, ...command.args],
+        input: `go\n${command.input}`,
+      }));
     };
+    // However the checks end, drop files they changed or left behind.
+    const settle = () => this.settle(run, step).finally(() => workspace.restore(step.commit_id!));
     const exitCode = () => (existsSync(exitFile()) ? readFileSync(exitFile(), "utf8").trim() : undefined);
 
     if (step.status !== "running") await begin();
-    await this.settle(run, step);
+    await settle();
     if (exitCode() === undefined) {
       await begin(); // Interrupted. Checks are safe to run again.
-      await this.settle(run, step);
+      await settle();
     }
-    const commit = step.commit_id!;
-    await workspace.restore(commit); // Drop files the checks changed or left behind.
 
     if (exitCode() === "0") {
       this.whileRunning(run, () => {
-        this.store.record(run, "summary", `Checks passed: ${this.loaded.config.checks.join(", ")}`, step);
-        this.finish(run, step, { commit_id: commit });
+        this.store.record(run, "summary", `Checks passed: ${checks.join(", ")}`, step);
+        this.finish(run, step, {});
       });
       return;
     }
@@ -302,7 +322,8 @@ export class Engine {
     const host = createCodeHost(config.codeHost, context);
     const workspace = this.workspace(run.id);
     const steps = this.store.steps(run.id);
-    const checked = steps[step.position - 1]!.commit_id!;
+    const checks = steps[step.position - 1]!;
+    const checked = checks.commit_id!;
     if (await workspace.sameFiles(run.base!, checked)) throw new Problem("Nothing changed, so there is nothing to deliver.");
 
     const title = `${run.ticket.key}: ${run.ticket.title}`;
@@ -315,7 +336,7 @@ export class Engine {
     this.whileRunning(run, () => {});
     await workspace.push(host.remote(), step.commit_id!, run.branch);
     const changes = steps.findLast((s) => s.position < step.position && !isBuiltIn(s.stage))?.output ?? "";
-    const { url } = await host.openDraft({ branch: run.branch, title, body: describeChange(run, changes, config.checks) });
+    const { url } = await host.openDraft({ branch: run.branch, title, body: describeChange(run, changes, checks.settings.checks) });
     this.whileRunning(run, () => {
       this.store.updateRun(run.id, { url });
       this.store.record(run, "summary", `Draft pull request: ${url}`, step);
@@ -352,9 +373,11 @@ export class Engine {
     run: Run,
     step: Step,
     sessionId: string | null,
-    command: { file: string; args: string[]; env: NodeJS.ProcessEnv; input: string },
-    lastArgument?: () => string,
+    program: Program,
+    wrap: (command: Command) => Command = (command) => command,
   ): Promise<void> {
+    const place = this.place(run.id);
+    await this.environment.start(place);
     if (this.pausing) throw new Halted();
     this.whileRunning(run, () => {
       this.store.updateStep(step, {
@@ -366,22 +389,20 @@ export class Engine {
     const log = this.logPath(step);
     mkdirSync(join(log, ".."), { recursive: true, mode: 0o700 });
     rmSync(`${log}.exit`, { force: true });
-    const args = lastArgument ? [...command.args, lastArgument()] : command.args;
-    await launch({ ...command, args, cwd: this.workspace(run.id).files }, log, ({ pid, started }) =>
+    const command = wrap(this.environment.command(place, program));
+    await launch({ ...command, cwd: place.files }, log, ({ pid, started }) =>
       this.store.updateStep(step, { pid, pid_started: started }),
     );
   }
 
-  /** Waits until the step's process is confirmed dead, so a session never has two agents. */
+  /** Waits until everything the step started is confirmed dead, so a session never has two agents. */
   private async settle(run: Run, step: Step): Promise<void> {
     const process = processOf(step);
-    if (process) {
-      const limit = this.loaded.config.timeoutMinutes;
-      if ((await waitForExit(process, step.started_at! + limit * 60_000)) === "timeout") {
-        await stop(process);
-        throw new Problem(`${step.stage} ran for more than ${limit} minutes and was stopped.`);
-      }
-    }
+    const limit = this.loaded.config.timeoutMinutes;
+    const late = process && (await waitForExit(process, step.started_at! + limit * 60_000)) === "timeout";
+    if (late) await stop(process);
+    await this.environment.stop(this.place(run.id));
+    if (late) throw new Problem(`${step.stage} ran for more than ${limit} minutes and was stopped.`);
     if (this.pausing || this.store.run(run.id).status !== "running") throw new Halted();
   }
 
@@ -389,6 +410,15 @@ export class Engine {
   private fixer(step: Step): Step | undefined {
     const { fixWith } = step.settings;
     return fixWith ? this.store.steps(step.run_id).find((s) => s.stage === fixWith) : undefined;
+  }
+
+  /** The run is over either way, so a failure here is only worth mentioning. */
+  private async tidy(run: Run): Promise<void> {
+    await this.environment.remove(this.place(run.id)).catch((error: Error) => this.say(`Could not clean up. ${error.message}`));
+  }
+
+  private place(runId: string): Place {
+    return { id: runId, files: this.workspace(runId).files };
   }
 
   directory(runId: string): string {

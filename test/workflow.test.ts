@@ -45,6 +45,17 @@ describe("workflow", { concurrency: true }, () => {
     }
   });
 
+  it("gives the agent cloud credentials only when Claude Code is set to use that cloud", async (t) => {
+    const cloud = { AWS_SECRET_ACCESS_KEY: "x", GOOGLE_API_KEY: "x", CLAUDE_CODE_MESSAGING_TOKEN: "x", ANTHROPIC_API_KEY: "x" };
+    const seen = async (env: Record<string, string>) => {
+      const s = sandbox(t, { steps: [plan, build], env });
+      await s.factory("start", "T-1");
+      return s.calls()[1]!.env.filter((name) => name in cloud).sort();
+    };
+    assert.deepEqual(await seen(cloud), ["ANTHROPIC_API_KEY"]);
+    assert.deepEqual(await seen({ ...cloud, CLAUDE_CODE_USE_BEDROCK: "1" }), ["ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY"]);
+  });
+
   it("keeps credentials from checks", async (t) => {
     const s = sandbox(t, { steps: [plan, build], checks: ['test -z "$GITHUB_TOKEN$SOME_OTHER_SECRET"'] });
     assert.equal((await s.factory("start", "T-1")).code, 0);
@@ -93,6 +104,30 @@ describe("workflow", { concurrency: true }, () => {
     const s = sandbox(t, { steps: [plan, build], checks: ["echo junk > junk.txt", "echo edited > readme.txt"] });
     await s.factory("start", "T-1");
     assert.equal(s.git("diff", "--name-only", "main", s.inspect().run.branch), "hello.txt");
+  });
+
+  it("does not let checks rely on ignored files, which are not delivered", async (t) => {
+    const s = sandbox(t, { steps: [plan, { ...build, write: { "hello.txt": "hello\n", "ignored/lib.txt": "x" } }], checks: ["test ! -e ignored"] });
+    const started = await s.factory("start", "T-1");
+    assert.equal(started.code, 0, started.output);
+  });
+
+  it("lists the checks that ran, even if the settings have changed since", async (t) => {
+    const s = sandbox(t, { steps: [plan, build], approval: true });
+    await s.factory("start", "T-1");
+    s.configure({ checks: ["never-ran"] });
+    assert.equal((await s.factory("approve", "T-1")).code, 0);
+    assert.match(readFileSync(s.inspect().run.url!, "utf8"), /Checks passed:\*\* `test -f hello\.txt`/);
+  });
+
+  it("checks a fix made by hand without calling the agent", async (t) => {
+    const bad = { ...build, write: { "hello.txt": "wrong\n" } };
+    const s = sandbox(t, { steps: [plan, bad, bad, bad], checks: ["grep hello hello.txt"] });
+    await s.factory("start", "T-1");
+    writeFileSync(join(s.inspect().files, "hello.txt"), "hello by hand\n");
+    assert.equal((await s.factory("retry", "T-1")).code, 0);
+    assert.equal(s.calls().length, 3);
+    assert.equal(s.git("show", `${s.inspect().run.branch}:hello.txt`), "hello by hand");
   });
 
   it("keeps what a failed check left behind out of the fix", async (t) => {
