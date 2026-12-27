@@ -1,0 +1,362 @@
+// Draws the page from the list of runs, which the server sends again whenever something changes.
+
+let runs = null;
+let repos = [];
+const drafts = {}; // Text typed but not sent yet, so that redrawing never loses it.
+const lastDrawn = {};
+let justApproved = null;
+
+const $ = (id) => document.getElementById(id);
+const chosen = () => runs.find((run) => run.id === location.hash.slice(1));
+
+const statusText = {
+  planning: "Writing the plan",
+  waiting: "Waiting for you",
+  approved: "Plan approved",
+  failed: "Stopped",
+};
+
+/** Text always goes in as text, never as HTML, because tickets and plans can contain anything. */
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(props)) {
+    if (name.startsWith("on")) node.addEventListener(name.slice(2), value);
+    else if (name in node && name !== "list") node[name] = value;
+    else node.setAttribute(name, value);
+  }
+  node.append(...children.flat().filter((child) => child !== null && child !== undefined && child !== false));
+  return node;
+}
+
+// ---- Talking to the server
+
+async function post(path, body = {}) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  }).catch(() => null);
+  if (!response) throw new Error("The factory isn't running. Start it again with npm start.");
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.problem);
+  return result;
+}
+
+/** Runs an action from a button or form, and shows any problem next to it. */
+function doing(action) {
+  return async (event) => {
+    event.preventDefault();
+    const box = event.currentTarget.closest("form, .decision, .desk, section");
+    box.querySelector(".problem.now")?.remove();
+    try {
+      await action();
+    } catch (error) {
+      box.append(el("p", { className: "problem now", role: "alert" }, error.message));
+    }
+  };
+}
+
+const events = new EventSource("/api/events");
+events.onmessage = ({ data }) => {
+  const before = runs;
+  runs = JSON.parse(data);
+  $("offline").hidden = true;
+  for (const run of runs) {
+    const old = before?.find(({ id }) => id === run.id);
+    if (old && old.status !== run.status) $("announce").textContent = `${run.title}: ${statusText[run.status]}`;
+  }
+  draw();
+};
+events.onerror = () => ($("offline").hidden = false);
+
+// ---- Drawing
+
+/** Redraws one part of the page only if what it shows has changed, and keeps the focus where it was. */
+function redraw(id, shows, build) {
+  const key = JSON.stringify(shows);
+  if (lastDrawn[id] === key) return;
+  lastDrawn[id] = key;
+  const focused = document.activeElement?.id;
+  $(id).replaceChildren(...build());
+  if (focused) $(focused)?.focus();
+}
+
+function draw() {
+  if (!runs) return;
+  const run = chosen();
+  const waiting = runs.filter(({ status }) => status === "waiting").length;
+  document.title = waiting ? `${waiting} waiting for you - Factory` : "Factory";
+  redraw("runs", [run?.id, runs.map(({ id, title, status }) => [id, title, status])], drawList);
+  redraw("sheet", run ?? "new", () => (run ? drawRun(run) : drawNewRun()));
+  tick();
+}
+
+function drawList() {
+  return runs.map((run) =>
+    el(
+      "a",
+      { id: `link-${run.id}`, href: `#${run.id}`, ...(run === chosen() && { "aria-current": "page" }) },
+      el("span", { className: `lamp ${run.status}` }),
+      el("strong", {}, run.title),
+      el("small", {}, statusText[run.status]),
+    ),
+  );
+}
+
+function drawNewRun() {
+  const draft = (drafts.new ??= { repo: runs[0]?.repo ?? "", ticket: "" });
+  const submit = doing(async () => {
+    const { id } = await post("/api/runs", draft);
+    drafts.new = { repo: draft.repo, ticket: "" };
+    location.hash = id;
+  });
+  return [
+    el("h2", {}, "What needs doing?"),
+    el(
+      "form",
+      { onsubmit: submit },
+      el(
+        "div",
+        { className: "field" },
+        el("label", { htmlFor: "repo" }, "Repo"),
+        el("input", { id: "repo", list: "repos", value: draft.repo, placeholder: "~/repos/my-app", autocomplete: "off", spellcheck: false, required: true, oninput: (e) => (draft.repo = e.target.value) }),
+        el("datalist", { id: "repos" }, repos.map((value) => el("option", { value }))),
+        el("p", { className: "hint" }, "A Git repo on this machine. Planning only reads it."),
+      ),
+      el(
+        "div",
+        { className: "field" },
+        el("label", { htmlFor: "ticket" }, "Ticket"),
+        el("textarea", { id: "ticket", rows: 10, value: draft.ticket, required: true, oninput: (e) => (draft.ticket = e.target.value) }),
+        el("p", { className: "hint" }, "Paste it as it is. The first line becomes the title."),
+      ),
+      el("button", { className: "button" }, "Write the plan"),
+    ),
+  ];
+}
+
+function drawRun(run) {
+  return [
+    el("h2", {}, run.title),
+    el("p", { className: "where" }, run.repo),
+    drawStations(run),
+    run.status === "planning" ? drawPlanning(run) : run.plan ? drawPlan(run) : drawFailed(run),
+  ];
+}
+
+function drawStations(run) {
+  const plan = {
+    planning: ["busy", "", run.notes.length ? "Making your changes" : "Reading the code"],
+    failed: ["fault", "!", "Stopped"],
+  }[run.status] ?? ["done", "✓", clock(run.planEndedAt)];
+  const approval = {
+    waiting: ["yours", "?", "Waiting for you"],
+    approved: ["done", "✓", clock(run.approvedAt)],
+  }[run.status] ?? ["", "", "Not yet"];
+  const station = (name, [state, mark, detail]) =>
+    el("li", { className: state }, el("span", { className: "stop", ariaHidden: "true" }, mark), el("b", {}, name), el("small", {}, detail));
+  return el(
+    "ol",
+    { className: "stations" },
+    station("Ticket", ["done", "✓", clock(run.startedAt)]),
+    station("Plan", plan),
+    station("Your approval", approval),
+  );
+}
+
+function drawPlanning(run) {
+  return el(
+    "div",
+    { className: "work" },
+    el(
+      "ul",
+      { className: "activity" },
+      run.activity.length ? run.activity.map((text) => el("li", {}, text)) : el("li", {}, "Getting started"),
+    ),
+    el(
+      "div",
+      { className: "desk" },
+      el("dl", { className: "facts" }, fact("Time so far", el("span", { "data-since": run.planStartedAt }))),
+      el("button", { id: "stop", className: "button quiet", onclick: doing(() => post(`/api/runs/${run.id}/stop`)) }, "Stop"),
+      drawTicket(run),
+    ),
+  );
+}
+
+function drawFailed(run) {
+  return el(
+    "div",
+    { className: "work" },
+    el("p", { className: "problem" }, run.problem),
+    el(
+      "div",
+      { className: "desk" },
+      el("button", { id: "retry", className: "button", onclick: doing(() => post(`/api/runs/${run.id}/retry`)) }, "Try again"),
+      drawTicket(run),
+    ),
+  );
+}
+
+function drawPlan(run) {
+  const copy = el("button", {
+    id: "copy",
+    className: "button quiet",
+    onclick: doing(async () => {
+      await navigator.clipboard.writeText(run.plan);
+      copy.textContent = "Copied";
+    }),
+  }, "Copy plan");
+  return el(
+    "div",
+    { className: "work" },
+    el("article", { className: "plan" }, markdown(run.plan)),
+    el(
+      "div",
+      { className: "desk" },
+      run.status === "approved" ? drawStamp(run) : drawDecision(run),
+      copy,
+      el(
+        "dl",
+        { className: "facts" },
+        fact("Took", span(new Date(run.planEndedAt) - new Date(run.planStartedAt))),
+        fact("Cost", run.costUsd === null ? "Not measured" : `$${run.costUsd.toFixed(2)}`),
+      ),
+      drawTicket(run),
+      run.notes.length > 0 &&
+        el("details", {}, el("summary", {}, "Changes you asked for"), run.notes.map((note) => el("pre", {}, note))),
+    ),
+  );
+}
+
+function drawDecision(run) {
+  // After a failed change, the request is put back so that it can be sent again.
+  const draft = (drafts[run.id] ??= { note: run.problem ? (run.notes.at(-1) ?? "") : "" });
+  const send = el("button", {
+    id: "change",
+    className: "button quiet",
+    disabled: !draft.note.trim(),
+    onclick: doing(async () => {
+      await post(`/api/runs/${run.id}/change`, draft);
+      delete drafts[run.id];
+    }),
+  }, "Ask for changes");
+  const approve = doing(async () => {
+    justApproved = run.id;
+    await post(`/api/runs/${run.id}/approve`);
+  });
+  const typed = (event) => {
+    draft.note = event.target.value;
+    send.disabled = !draft.note.trim();
+  };
+  return el(
+    "section",
+    { className: "decision" },
+    run.problem && el("p", { className: "problem" }, `Your last change didn't finish, so this is the plan from before it. ${run.problem}`),
+    el("button", { id: "approve", className: "button", onclick: approve }, "Approve plan"),
+    el(
+      "div",
+      { className: "field" },
+      el("label", { htmlFor: "note" }, "Or say what to change"),
+      el("textarea", { id: "note", rows: 5, value: draft.note, oninput: typed }),
+      el("p", { className: "hint" }, "Answer its questions here too."),
+    ),
+    send,
+  );
+}
+
+function drawStamp(run) {
+  const fresh = justApproved === run.id;
+  justApproved = null;
+  const day = new Date(run.approvedAt).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" });
+  return el("p", { className: `stamp${fresh ? " fresh" : ""}` }, "Approved", el("small", {}, day));
+}
+
+const drawTicket = (run) => el("details", {}, el("summary", {}, "Original ticket"), el("pre", {}, run.ticket));
+const fact = (name, value) => [el("dt", {}, name), el("dd", {}, value)];
+
+// ---- Time
+
+const clock = (time) => new Date(time).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+function span(ms) {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
+function tick() {
+  for (const node of document.querySelectorAll("[data-since]"))
+    node.textContent = span(Date.now() - new Date(node.dataset.since));
+}
+
+// ---- Markdown: headings, paragraphs, lists, code and bold, which is all the prompt asks for
+
+function markdown(text) {
+  const blocks = [];
+  const lists = []; // Open lists, outermost first: { indent, node }
+  let paragraph = null;
+  const lines = text.replaceAll("\r", "").split("\n");
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const indent = line.match(/^\s*/)[0].length;
+    const fence = line.match(/^\s*(`{3,})/);
+    const heading = line.match(/^(#{1,6})\s+(.*)/);
+    const item = line.match(/^\s*([-*+]|\d+[.)])\s+(.*)/);
+    const inside = () => (indent > 0 ? lists.findLast((list) => list.indent < indent)?.node.lastElementChild : null);
+
+    if (fence) {
+      const code = [];
+      while (++i < lines.length && !lines[i].trim().startsWith(fence[1])) code.push(lines[i].slice(Math.min(indent, lines[i].match(/^\s*/)[0].length)));
+      const block = el("pre", { tabIndex: 0 }, el("code", {}, code.join("\n")));
+      const parent = inside();
+      parent ? parent.append(block) : blocks.push(block);
+      paragraph = null;
+    } else if (!line.trim()) {
+      paragraph = null;
+    } else if (heading) {
+      blocks.push(el(heading[1].length <= 2 ? "h3" : "h4", {}, inline(heading[2])));
+      lists.length = 0;
+      paragraph = null;
+    } else if (item) {
+      while (lists.length && lists.at(-1).indent > indent) lists.pop();
+      const tag = /\d/.test(item[1]) ? "ol" : "ul";
+      if (lists.at(-1)?.indent !== indent || lists.at(-1).node.localName !== tag) {
+        if (lists.at(-1)?.indent === indent) lists.pop();
+        const node = el(tag, tag === "ol" ? { start: parseInt(item[1], 10) } : {});
+        const parent = lists.at(-1)?.node.lastElementChild;
+        parent ? parent.append(node) : blocks.push(node);
+        lists.push({ indent, node });
+      }
+      const box = item[2].match(/^\[([ xX])\]\s+(.*)/);
+      paragraph = el("li", box ? { className: `check${box[1] === " " ? "" : " ticked"}` } : {}, inline(box ? box[2] : item[2]));
+      lists.at(-1).node.append(paragraph);
+    } else if (paragraph) {
+      paragraph.append(" ", ...inline(line.trim()));
+    } else {
+      const parent = inside();
+      if (!parent) lists.length = 0;
+      paragraph = el("p", {}, inline(line.trim()));
+      parent ? parent.append(paragraph) : blocks.push(paragraph);
+    }
+  }
+  return blocks;
+}
+
+function inline(text) {
+  return text.split(/(`[^`]+`|\*\*.+?\*\*)/).map((part) => {
+    if (/^`[^`]+`$/.test(part)) return el("code", {}, part.slice(1, -1));
+    if (/^\*\*.+\*\*$/.test(part)) return el("strong", {}, inline(part.slice(2, -2)));
+    return part;
+  });
+}
+
+// ---- Start
+
+addEventListener("hashchange", () => {
+  draw();
+  scrollTo(0, 0);
+});
+setInterval(tick, 1000);
+repos = await fetch("/api/repos").then((response) => response.json(), () => []);
+delete lastDrawn.sheet;
+draw();

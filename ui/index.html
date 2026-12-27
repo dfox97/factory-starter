@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Factory</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%231f5a4e' d='M1 15V6l5 3V6l5 3V1h4v14z'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <aside class="rail">
+      <h1>Factory</h1>
+      <a class="button quiet" href="#">New run</a>
+      <nav id="runs" aria-label="Runs"></nav>
+    </aside>
+    <main id="sheet"></main>
+    <p id="offline" role="alert" hidden>The factory isn't running. Start it again with <code>npm start</code>, and this page will catch up.</p>
+    <p id="announce" class="unseen" role="status"></p>
+  </body>
+</html>
