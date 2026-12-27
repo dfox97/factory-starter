@@ -63,8 +63,17 @@ code { font: 0.9em/1.5 ui-monospace, monospace; }
 }
 .rail h1 { margin: 0; font: 700 1.9rem/1 var(--din); letter-spacing: -0.01em; color: var(--machine); }
 .usage { font-size: 0.85rem; }
-.usage section { margin: 0.5rem 0; }
+.usage details { margin-bottom: 0.35rem; }
+.usage summary { cursor: pointer; font-weight: 600; }
+.usage details > div { padding-inline-start: 1rem; }
 .usage p { margin: 0; color: var(--soft); line-height: 1.4; }
+.usage-window { margin-block: 0.35rem 0.65rem; }
+.usage .usage-reading { display: flex; justify-content: space-between; gap: 0.5rem; color: var(--ink); }
+.usage meter { display: block; width: 100%; height: 0.6rem; margin-block: 0.2rem; }
+.usage meter::-webkit-meter-bar { background: var(--sunk); border: 1px solid var(--edge); border-radius: 1rem; }
+.usage meter::-webkit-meter-optimum-value { background: var(--machine); border-radius: 1rem; }
+.usage meter::-moz-meter-bar { background: var(--machine); border-radius: 1rem; }
+.usage small { color: var(--soft); }
 .usage .button { padding: 0.2rem 0.5rem; font-size: inherit; }
 #runs { overflow-y: auto; margin-inline: -0.5rem; padding: 0.25rem; }
 #runs a {

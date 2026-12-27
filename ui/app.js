@@ -118,9 +118,7 @@ async function refreshUsage() {
   if (button.disabled || !harnesses.length) return;
   button.disabled = true;
   try {
-    const sections = harnesses.map(({ label }) => el("section", {}, el("strong", {}, label), el("p", {}, "Loading usage…")));
-    $("usage").replaceChildren(...sections);
-    await Promise.all(harnesses.map(async ({ id, label }, index) => {
+    await Promise.all(harnesses.map(async ({ id }) => {
       let usage = {};
       try {
         const response = await fetch(`/api/usage/${encodeURIComponent(id)}`);
@@ -128,8 +126,7 @@ async function refreshUsage() {
       } catch {
         // Keep the window unavailable when the CLI or server cannot report it.
       }
-      sections[index].replaceChildren(
-        el("strong", {}, label),
+      $(`usage-${id}`).replaceChildren(
         usageWindow("5 hours", usage.fiveHour),
         usageWindow("7 days", usage.sevenDay),
       );
@@ -142,9 +139,12 @@ async function refreshUsage() {
 function usageWindow(label, window) {
   if (!window) return el("p", {}, `${label} · Unavailable`);
   const reset = window.resetsAt && new Date(window.resetsAt);
-  return el("p", {},
-    `${label} · ${window.usedPercent >= 100 ? "Limit reached" : `${window.usedPercent}% used`}`,
-    reset && el("small", {}, el("br"), "Resets ", el("time", { dateTime: reset.toISOString() },
+  return el("div", { className: "usage-window" },
+    el("p", { className: "usage-reading" },
+      el("span", {}, label),
+      el("strong", {}, window.usedPercent >= 100 ? "Limit reached" : `${window.usedPercent}% used`)),
+    el("meter", { min: 0, max: 100, value: window.usedPercent, "aria-label": `${label} usage` }),
+    reset && el("small", {}, "Resets ", el("time", { dateTime: reset.toISOString() },
       reset.toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" }))),
   );
 }
@@ -682,6 +682,10 @@ const [suggestions, configuration] = await Promise.all([
 ]);
 repos = suggestions;
 harnesses = configuration.harnesses ?? [];
+$("usage").replaceChildren(...harnesses.map(({ id, label }) =>
+  el("details", {}, el("summary", {}, label),
+    el("div", { id: `usage-${id}`, "aria-live": "polite" }, el("p", {}, "Loading usage…"))),
+));
 for (const { id } of harnesses) refreshModels(id);
 refreshUsage();
 if (configuration.model) {
