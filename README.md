@@ -6,7 +6,7 @@ You choose a repo and paste a ticket. A coding agent reads the code and writes a
 
 ## Start it
 
-You need [Node](https://nodejs.org) 24 or newer, Git, and [Claude Code](https://claude.com/claude-code) 2.1.257 or newer, signed in. There is nothing to install.
+You need [Node](https://nodejs.org) 24 or newer, Git, and a signed-in coding agent on your PATH. Use [Claude Code](https://claude.com/claude-code) 2.1.257 or newer, the [Codex CLI](https://developers.openai.com/codex/cli), or both.
 
 ```bash
 npm start
@@ -14,9 +14,11 @@ npm start
 
 This opens http://localhost:4400. To use another port, run `PORT=4401 npm start`.
 
+Choose Claude Code or Codex separately for ticket refinement and planning. Both model pickers load their catalogs from the installed CLI. After updating either CLI, return to the factory tab or reload the page to see the refreshed list. Claude Code may list the latest model in a family under an alias such as `opus`. The factory shows the model name reported by the CLI and saves the alias, so it follows the CLI's selection as the alias changes.
+
 ## Good to know
 
-- **It only reads the repo you choose.** The agent cannot change files, run commands or open your files elsewhere. It can read everything inside the repo, including ignored files such as `.env`.
+- **Planning uses read-only access.** Claude Code is limited to reading and searching the chosen repo. Codex starts in that repo and can run commands in its read-only sandbox, which may allow reads outside the repo. Both agents can read ignored files such as `.env`.
 - **It is only on your machine.** Nobody else can open the page. The agent does send the code it reads to its model provider, as it does when you use it directly.
 - **Each run is a file** in `runs/`, which Git ignores. Delete the file to remove the run, then restart the factory.
 - **Costs** are what the agent reports. If part of a run could not be measured, the page says "Not measured".
@@ -26,11 +28,13 @@ This opens http://localhost:4400. To use another port, run `PORT=4401 npm start`
 | To change | Edit |
 | --- | --- |
 | What a good plan looks like | `prompts/plan.md` |
-| The model | `FACTORY_MODEL=<name> npm start`. Otherwise it uses your agent's default. |
-| The coding agent | `agent.ts`, the only file that knows which one is used |
+| The model | Choose it in the factory. `FACTORY_MODEL` overrides the Claude default. |
+| The coding agent | Choose it in the factory for each phase. |
 | The page | `ui/` |
 
 Run the tests with `npm test`. They use a stand-in agent, so they cost nothing.
+
+To add a harness, register its runner, model catalog, and model ID validation in `agent.ts`. The factory builds both agent pickers from that registry. A harness can expose models from multiple providers by returning display names and model IDs that its runner can resolve.
 
 ## Phases
 

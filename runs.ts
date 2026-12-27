@@ -3,8 +3,7 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 
 import { join } from "node:path";
 
 export type RefinementQuestion = { question: string; suggestion: string };
-export const claudeModels = ["", "opus", "sonnet", "haiku", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"] as const;
-export type AgentSelection = { harness: "claude"; model: (typeof claudeModels)[number] };
+export type AgentSelection = { harness: keyof typeof import("./agent.ts").harnesses; model: string };
 export type TicketVersion = { title: string; ticket: string; savedAt: string };
 export type Refinement = {
   mode?: "interview" | "direct";

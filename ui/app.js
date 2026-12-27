@@ -3,6 +3,9 @@
 let runs = null;
 let repos = [];
 let claudeDefault = "Claude Code settings";
+let harnesses = [];
+const catalogs = new Map();
+const catalogRequests = new Set();
 const drafts = {}; // Text typed but not sent yet, so that redrawing never loses it.
 const ticketEdits = {};
 const planEdits = {};
@@ -80,6 +83,32 @@ events.onmessage = ({ data }) => {
   draw();
 };
 events.onerror = () => ($("offline").hidden = false);
+
+async function refreshModels(harness) {
+  if (catalogRequests.has(harness)) return;
+  catalogRequests.add(harness);
+  const previous = catalogs.get(harness);
+  let catalog;
+  try {
+    const response = await fetch(`/api/models/${encodeURIComponent(harness)}`);
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.problem);
+    catalog = { models: result.models };
+  } catch {
+    catalog = { models: previous?.models ?? [], problem: "Could not refresh models. Check the agent installation and sign-in." };
+  } finally {
+    catalogRequests.delete(harness);
+  }
+  catalogs.set(harness, catalog);
+  if (JSON.stringify(previous) !== JSON.stringify(catalog) && visibleHarnesses().has(harness)) {
+    delete lastDrawn.sheet;
+    draw();
+  }
+}
+
+function visibleHarnesses() {
+  return new Set(Array.from(document.querySelectorAll("[data-model-harness]"), (field) => field.dataset.modelHarness));
+}
 
 // ---- Drawing
 
@@ -162,10 +191,8 @@ function drawNewRun() {
         el("p", { className: "hint" }, "A Git repo on this machine. Planning only reads it."),
       ),
       ticketFields(draft, (field, value) => (draft[field] = value)),
-      el("div", { className: "agent-fields" },
-        modelField("ticket", "Ticket model", draft.agent),
-        modelField("plan", "Planning model", draft.planAgent),
-      ),
+      agentFields("ticket", "Ticket", draft.agent),
+      agentFields("plan", "Planning", draft.planAgent),
       el("button", { className: "button" }, "Refine and plan"),
     ),
   ];
@@ -419,30 +446,38 @@ function agentFields(id, phase, agent) {
     { className: "agent-fields" },
     el("div", { className: "field" },
       el("label", { htmlFor: `${id}-harness` }, `${phase} agent`),
-      el("select", { id: `${id}-harness`, onchange: (e) => (agent.harness = e.target.value) },
-        el("option", { value: "claude" }, "Claude Code")),
+      el("select", { id: `${id}-harness`, onchange: (e) => {
+        agent.harness = e.target.value;
+        agent.model = "";
+        delete lastDrawn.sheet;
+        draw();
+        refreshModels(agent.harness);
+      } },
+        harnesses.map(({ id, label }) => el("option", { value: id, selected: agent.harness === id }, label))),
     ),
     modelField(id, `${phase} model`, agent),
   );
 }
 
 function modelField(id, label, agent) {
+  const harness = harnesses.find(({ id }) => id === agent.harness);
+  const catalog = catalogs.get(agent.harness);
   const models = [
-    ["", `Claude default (${claudeDefault})`],
-    ["claude-opus-5-6", "Opus 5.6"],
-    ["claude-sonnet-5-6", "Sonnet 5.6"],
-    ["claude-haiku-5-5", "Haiku 5.5"],
+    ["", agent.harness === "claude" ? `Claude default (${claudeDefault})` : `${harness?.label ?? agent.harness} default`],
+    ...(catalog?.models ?? []).map(({ model, displayName }) => [model, displayName]),
   ];
   const aliases = { opus: "Opus", sonnet: "Sonnet", haiku: "Haiku" };
-  if (Object.hasOwn(aliases, agent.model)) models.push([agent.model, `${aliases[agent.model]} (auto)`]);
+  if (agent.model && !models.some(([value]) => value === agent.model))
+    models.push([agent.model, agent.harness === "claude" && Object.hasOwn(aliases, agent.model) ? `${aliases[agent.model]} (auto)` : agent.model]);
   return el(
     "div",
-    { className: "field" },
+    { className: "field", "data-model-harness": agent.harness },
     el("label", { htmlFor: `${id}-model` }, label),
     el("div", { className: "model-select" },
-      el("img", { src: "/claude.svg", alt: "", width: 16, height: 16 }),
+      harness?.icon && el("img", { src: harness.icon, alt: "", width: 16, height: 16 }),
       el("select", { id: `${id}-model`, onchange: (e) => (agent.model = e.target.value) },
         models.map(([value, name]) => el("option", { value, selected: value === agent.model }, name)))),
+    catalog?.problem && el("p", { className: "hint", role: "status" }, catalog.problem),
   );
 }
 
@@ -606,11 +641,16 @@ addEventListener("hashchange", () => {
   scrollTo(0, 0);
 });
 setInterval(tick, 1000);
+window.addEventListener("focus", () => {
+  for (const harness of visibleHarnesses()) refreshModels(harness);
+});
 const [suggestions, configuration] = await Promise.all([
   fetch("/api/repos").then((response) => response.json(), () => []),
   fetch("/api/model").then((response) => response.ok ? response.json() : {}).catch(() => ({})),
 ]);
 repos = suggestions;
+harnesses = configuration.harnesses ?? [];
+for (const { id } of harnesses) refreshModels(id);
 if (configuration.model) {
   const model = configuration.model;
   const [, family, major, minor] = model.match(/^(?:claude-)?(opus|sonnet|haiku)(?:-(\d+)(?:-(\d+))?)?$/i) ?? [];

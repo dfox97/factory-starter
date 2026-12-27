@@ -7,8 +7,8 @@ import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { ask } from "./agent.ts";
-import { claudeModels, loadRuns, saveRun, type AgentSelection, type Run, type TicketVersion } from "./runs.ts";
+import { ask, harnesses } from "./agent.ts";
+import { loadRuns, saveRun, type AgentSelection, type Run, type TicketVersion } from "./runs.ts";
 import { refinementPrompt, readRefinement } from "./refinement.ts";
 
 const HERE = import.meta.dirname;
@@ -43,8 +43,9 @@ function stopped(run: Run, problem: string): void {
 function agentSelection(value: unknown, previous?: AgentSelection): AgentSelection | undefined {
   if (value === undefined) return previous;
   const { harness, model } = value as Partial<AgentSelection> ?? {};
-  if (harness !== "claude") throw new Problem("Choose an available agent.");
-  if (model === undefined || !claudeModels.includes(model))
+  if (typeof harness !== "string" || !Object.hasOwn(harnesses, harness))
+    throw new Problem("Choose an available agent.");
+  if (typeof model !== "string" || !harnesses[harness].accepts(model))
     throw new Problem("Choose an available model.");
   return { harness, model };
 }
@@ -322,7 +323,20 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     return void response.writeHead(200, headers).end(readFileSync(join(HERE, "ui", page[0])));
   }
   if (request.method === "GET" && path === "/api/repos") return void send(200, suggestRepos());
-  if (request.method === "GET" && path === "/api/model") return void send(200, { model: configuredModel() });
+  if (request.method === "GET" && path === "/api/model") return void send(200, {
+    model: configuredModel(),
+    harnesses: Object.entries(harnesses).map(([id, { label, icon }]) => ({ id, label, icon })),
+  });
+  const catalog = path.match(/^\/api\/models\/([a-z0-9-]+)$/)?.[1];
+  if (request.method === "GET" && catalog && Object.hasOwn(harnesses, catalog)) {
+    const harness = harnesses[catalog as AgentSelection["harness"]];
+    response.setHeader("Cache-Control", "no-store");
+    try {
+      return void send(200, { models: await harness.models() });
+    } catch {
+      return void send(503, { problem: `Could not load ${harness.label} models. Check the installation and sign-in.` });
+    }
+  }
   if (request.method === "GET" && path === "/api/events") {
     response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
     response.write(`data: ${state()}\n\n`);
