@@ -63,7 +63,7 @@ function doing(action) {
     const box = event.currentTarget.closest("form, .decision, .desk, section");
     box.querySelector(".problem.now")?.remove();
     try {
-      await action();
+      await action(event);
     } catch (error) {
       box.append(el("p", { className: "problem now", role: "alert" }, error.message));
     }
@@ -75,11 +75,14 @@ events.onmessage = ({ data }) => {
   const before = runs;
   runs = JSON.parse(data);
   $("offline").hidden = true;
+  let finishedWork = false;
   for (const run of runs) {
     const old = before?.find(({ id }) => id === run.id);
     if (run.status === "refining" && old?.status !== "refining") delete refinementEdits[run.id];
     if (old && old.status !== run.status) $("announce").textContent = `${run.title}: ${statusText[run.status]}`;
+    if (old && !old.planEndedAt && run.planEndedAt) finishedWork = true;
   }
+  if (finishedWork) refreshUsage();
   draw();
 };
 events.onerror = () => ($("offline").hidden = false);
@@ -108,6 +111,42 @@ async function refreshModels(harness) {
 
 function visibleHarnesses() {
   return new Set(Array.from(document.querySelectorAll("[data-model-harness]"), (field) => field.dataset.modelHarness));
+}
+
+async function refreshUsage() {
+  const button = $("refresh-usage");
+  if (button.disabled || !harnesses.length) return;
+  button.disabled = true;
+  try {
+    const sections = harnesses.map(({ label }) => el("section", {}, el("strong", {}, label), el("p", {}, "Loading usage…")));
+    $("usage").replaceChildren(...sections);
+    await Promise.all(harnesses.map(async ({ id, label }, index) => {
+      let usage = {};
+      try {
+        const response = await fetch(`/api/usage/${encodeURIComponent(id)}`);
+        if (response.ok) usage = await response.json();
+      } catch {
+        // Keep the window unavailable when the CLI or server cannot report it.
+      }
+      sections[index].replaceChildren(
+        el("strong", {}, label),
+        usageWindow("5 hours", usage.fiveHour),
+        usageWindow("7 days", usage.sevenDay),
+      );
+    }));
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function usageWindow(label, window) {
+  if (!window) return el("p", {}, `${label} · Unavailable`);
+  const reset = window.resetsAt && new Date(window.resetsAt);
+  return el("p", {},
+    `${label} · ${window.usedPercent >= 100 ? "Limit reached" : `${window.usedPercent}% used`}`,
+    reset && el("small", {}, el("br"), "Resets ", el("time", { dateTime: reset.toISOString() },
+      reset.toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" }))),
+  );
 }
 
 // ---- Drawing
@@ -209,20 +248,16 @@ function drawRun(run) {
 }
 
 function drawRefinement(run) {
-  const { questions, rounds, draft } = run.refinement;
+  const { questions, revision, draft } = run.refinement;
   const ticketAgent = agentFor(run, "ticket");
   const planAgent = agentFor(run, "plan");
-  const edits = (refinementEdits[run.id] ??= { title: run.title, ticket: draft, source: draft, round: -1, answers: [] });
-  if (edits.source !== draft) {
-    edits.ticket = draft;
-    edits.source = draft;
-  }
-  if (edits.round !== rounds.length) {
-    edits.answers = questions.map(() => "");
-    edits.round = rounds.length;
+  let edits = refinementEdits[run.id];
+  if (!edits || edits.revision !== revision) {
+    edits = { revision, title: run.title, ticket: draft, answers: questions.map(() => "") };
+    refinementEdits[run.id] = edits;
   }
   const submitAnswers = doing(async () => {
-    await post(`/api/runs/${run.id}/answer`, { answers: edits.answers, round: rounds.length, agent: ticketAgent });
+    await post(`/api/runs/${run.id}/answer`, { answers: edits.answers, revision, agent: ticketAgent });
   });
   const submitTicket = doing((event) => {
     const action = event.submitter?.value === "refine" ? "reopenRefinement" : "finishRefinement";
@@ -495,12 +530,7 @@ function drawTicketHistory(run, draft) {
       el("pre", {}, ticket),
       el("button", {
         className: "button quiet",
-        onclick: doing(async () => {
-          await post(`/api/runs/${run.id}/restoreTicket`, { title: draft?.title, ticket: draft?.ticket, version: index });
-          delete refinementEdits[run.id];
-          lastDrawn.sheet = null;
-          draw();
-        }),
+        onclick: doing(() => post(`/api/runs/${run.id}/restoreTicket`, { title: draft?.title, ticket: draft?.ticket, version: index })),
       }, "Restore as draft"),
     )).reverse(),
   );
@@ -643,7 +673,9 @@ addEventListener("hashchange", () => {
 setInterval(tick, 1000);
 window.addEventListener("focus", () => {
   for (const harness of visibleHarnesses()) refreshModels(harness);
+  refreshUsage();
 });
+$("refresh-usage").onclick = refreshUsage;
 const [suggestions, configuration] = await Promise.all([
   fetch("/api/repos").then((response) => response.json(), () => []),
   fetch("/api/model").then((response) => response.ok ? response.json() : {}).catch(() => ({})),
@@ -651,6 +683,7 @@ const [suggestions, configuration] = await Promise.all([
 repos = suggestions;
 harnesses = configuration.harnesses ?? [];
 for (const { id } of harnesses) refreshModels(id);
+refreshUsage();
 if (configuration.model) {
   const model = configuration.model;
   const [, family, major, minor] = model.match(/^(?:claude-)?(opus|sonnet|haiku)(?:-(\d+)(?:-(\d+))?)?$/i) ?? [];

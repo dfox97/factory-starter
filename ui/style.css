@@ -62,6 +62,10 @@ code { font: 0.9em/1.5 ui-monospace, monospace; }
   gap: 1.25rem;
 }
 .rail h1 { margin: 0; font: 700 1.9rem/1 var(--din); letter-spacing: -0.01em; color: var(--machine); }
+.usage { font-size: 0.85rem; }
+.usage section { margin: 0.5rem 0; }
+.usage p { margin: 0; color: var(--soft); line-height: 1.4; }
+.usage .button { padding: 0.2rem 0.5rem; font-size: inherit; }
 #runs { overflow-y: auto; margin-inline: -0.5rem; padding: 0.25rem; }
 #runs a {
   display: grid;

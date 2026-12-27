@@ -6,6 +6,7 @@ export type RefinementQuestion = { question: string; suggestion: string };
 export type AgentSelection = { harness: keyof typeof import("./agent.ts").harnesses; model: string };
 export type TicketVersion = { title: string; ticket: string; savedAt: string };
 export type Refinement = {
+  revision: string;
   mode?: "interview" | "direct";
   source?: string;
   questions: RefinementQuestion[];

@@ -4,7 +4,7 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, normalize } from "node:path";
 import { after, before, test } from "node:test";
 import type { Run } from "../runs.ts";
 
@@ -15,11 +15,22 @@ const agent = join(dir, "agent.mjs");
 let server: ChildProcess;
 let url = "";
 
-const FAKE_AGENT = `#!/usr/bin/env node
-import { readFileSync, appendFileSync } from "node:fs";
+const FAKE_AGENT = `import { readFileSync, appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const say = (event) => console.log(JSON.stringify(event));
+if (process.argv.includes("--input-format")) {
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { request_id, request } = JSON.parse(line);
+    const response = request.subtype === "initialize"
+      ? { models: [{ value: "sonnet", displayName: "Sonnet" }] }
+      : { rate_limits: { five_hour: { utilization: 100, resets_at: "2026-12-27T20:00:00Z" },
+                         seven_day: { utilization: 40, resets_at: "2026-12-29T03:00:00Z" } } };
+    say({ type: "control_response", response: { request_id, subtype: "success", response } });
+  }
+  process.exit(0);
+}
 const prompt = readFileSync(0, "utf8");
 appendFileSync(${JSON.stringify(join(dir, "asked.jsonl"))}, JSON.stringify({ prompt, cwd: process.cwd(), args: process.argv.slice(2) }) + "\\n");
-const say = (event) => console.log(JSON.stringify(event));
 say({ type: "assistant", message: { content: [{ type: "tool_use", name: "Read", input: { file_path: process.cwd() + "/a.txt" } }] } });
 if (prompt.includes("BE SLOW")) await new Promise((r) => setTimeout(r, 60_000));
 if (prompt.includes("BREAK")) { console.error("the model is overloaded"); process.exit(1); }
@@ -95,7 +106,7 @@ before(async () => {
   mkdirSync(join(repo, "sub"), { recursive: true });
   execFileSync("git", ["init", "-q", repo]);
   writeFileSync(join(repo, "a.txt"), "hello\n");
-  writeFileSync(agent, FAKE_AGENT, { mode: 0o755 });
+  writeFileSync(agent, FAKE_AGENT);
   await open();
 });
 after(async () => {
@@ -140,7 +151,8 @@ test("refines a ticket in rounds and plans from the person's edited draft", asyn
   const first = await reaches(id, "refinement");
   assert.equal(first.refinement?.questions[0]?.suggestion, "Only admins");
   assert.equal(first.plan, null);
-  assert.equal((await post(`/api/runs/${id}/answer`, { round: 0, answers: ["Only admins"] })).status, 200);
+  const answer = { revision: first.refinement?.revision, answers: ["Only admins"] };
+  assert.equal((await post(`/api/runs/${id}/answer`, answer)).status, 200);
   const second = await reaches(id, "refinement");
   assert.deepEqual(second.refinement?.questions, []);
   assert.equal(second.refinement?.draft, "Only admins can export.");
@@ -157,6 +169,9 @@ test("refines a ticket in rounds and plans from the person's edited draft", asyn
   const reopened = await reaches(id, "refinement");
   assert.equal(reopened.refinement?.source, planned.ticket);
   assert.equal(reopened.refinement?.questions.length, 1);
+  const stale = await post(`/api/runs/${id}/answer`, answer);
+  assert.equal(stale.status, 400);
+  assert.match((await read(stale)).problem, /questions have moved on/);
 });
 
 test("drafts a ticket without questions and waits for the planning checkpoint", async () => {
@@ -259,12 +274,16 @@ test("explains what is missing", async () => {
 
 test("uses the whole repo when given a folder inside it", async () => {
   const { id } = await read(await post("/api/runs", { repo: join(repo, "sub"), ticket: "From inside" }));
-  assert.equal((await reaches(id, "waiting")).repo, repo);
+  assert.equal(normalize((await reaches(id, "waiting")).repo), repo);
 });
 
 test("refuses other websites", async () => {
   assert.equal((await post("/api/runs", { repo, ticket: "x" }, { origin: "https://example.com" })).status, 403);
   assert.equal((await post("/api/runs", { repo, ticket: "x" }, {})).status, 403);
+  for (const endpoint of ["models", "usage"]) {
+    const response = await fetch(`${url}/api/${endpoint}/claude`, { headers: { "sec-fetch-site": "cross-site" } });
+    assert.equal(response.status, 403);
+  }
   const status = await new Promise((resolve, reject) => {
     const { port } = new URL(url);
     request({ port, host: "127.0.0.1", path: "/api/events", headers: { host: "example.com" } }, (r) => {
@@ -273,4 +292,15 @@ test("refuses other websites", async () => {
     }).on("error", reject).end();
   });
   assert.equal(status, 403);
+});
+
+test("reads account usage without sending a prompt", async () => {
+  const requests = asked().length;
+  const response = await fetch(`${url}/api/usage/claude`);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    fiveHour: { usedPercent: 100, resetsAt: Date.parse("2026-12-27T20:00:00Z") },
+    sevenDay: { usedPercent: 40, resetsAt: Date.parse("2026-12-29T03:00:00Z") },
+  });
+  assert.equal(asked().length, requests);
 });

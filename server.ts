@@ -3,12 +3,12 @@ import { execFile, spawn } from "node:child_process";
 import { readdirSync, existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { ask, harnesses } from "./agent.ts";
-import { loadRuns, saveRun, type AgentSelection, type Run, type TicketVersion } from "./runs.ts";
+import { ask, harnesses, type Answer } from "./agent.ts";
+import { loadRuns, saveRun, type AgentSelection, type Refinement, type Run, type TicketVersion } from "./runs.ts";
 import { refinementPrompt, readRefinement } from "./refinement.ts";
 
 const HERE = import.meta.dirname;
@@ -24,9 +24,11 @@ const runs = new Map(loadRuns().map((run) => [run.id, run]));
 const working = new Map<string, { stop: AbortController; activity: string[] }>();
 const listeners = new Set<ServerResponse>();
 
-for (const run of runs.values())
+for (const run of runs.values()) {
+  if (run.refinement && !run.refinement.revision) run.refinement.revision = randomUUID();
   if (run.status === "planning") stopped(run, "The factory was closed while the plan was being written.");
   else if (run.status === "refining") stopped(run, "The factory was closed during refinement.");
+}
 
 function update(run: Run, change: Partial<Run>): void {
   Object.assign(run, change);
@@ -59,7 +61,17 @@ function ticketHistory(run: Run): TicketVersion[] {
   return remember(run.ticketHistory ?? [], run.title, run.status === "refinement" ? run.refinement!.draft : run.ticket);
 }
 
-async function start(repo: unknown, ticket: unknown, title: unknown, refine: unknown, agent: unknown, planAgent: unknown): Promise<Run> {
+function readTicket(title: unknown, ticket: unknown) {
+  if (typeof title !== "string" || !title.trim()) throw new Problem("Enter a title first.");
+  if (typeof ticket !== "string" || !ticket.trim()) throw new Problem("Enter the ticket first.");
+  return { title: title.trim(), ticket: ticket.trim() };
+}
+
+function newRefinement(ticket: string, mode?: Refinement["mode"]): Refinement {
+  return { revision: randomUUID(), mode, source: ticket, draft: ticket, questions: [], rounds: [] };
+}
+
+async function start({ repo, ticket, title, refine, agent, planAgent }: Record<string, unknown>): Promise<Run> {
   if (typeof ticket !== "string" || !ticket.trim()) throw new Problem("Paste the ticket first.");
   if (title !== undefined && (typeof title !== "string" || !title.trim())) throw new Problem("Enter a title first.");
   const run: Run = {
@@ -80,24 +92,45 @@ async function start(repo: unknown, ticket: unknown, title: unknown, refine: unk
     planAgent: agentSelection(planAgent),
   };
   runs.set(run.id, run);
-  const mode = refine === "direct" ? "direct" : "interview";
-  const refineTicket = refine === true || refine === "interview" || refine === "direct";
-  void plan(run, refineTicket ? { refinement: { mode, questions: [], rounds: [], draft: run.ticket } } : {}, refineTicket);
+  if (refine === true || refine === "interview" || refine === "direct")
+    void refineTicket(run, { refinement: newRefinement(run.ticket, refine === "direct" ? "direct" : "interview") });
+  else void plan(run);
   return run;
 }
 
-async function plan(run: Run, changes: Partial<Run> = {}, refine = false): Promise<void> {
+function plan(run: Run, changes: Partial<Run> = {}) {
+  return workOn(run, { ...changes, status: "planning" }, "planAgent", promptFor,
+    (answer) => ({ status: "waiting", plan: answer.text }));
+}
+
+function refineTicket(run: Run, changes: Partial<Run>) {
+  return workOn(
+    run, { ticketHistory: ticketHistory(run), ...changes, status: "refining" }, "ticketAgent", refinementPrompt,
+    (answer) => {
+      const refinement = run.refinement!;
+      return {
+        status: "refinement",
+        ticketHistory: remember(run.ticketHistory ?? [], run.title, refinement.draft),
+        refinement: { ...refinement, ...readRefinement(answer.text, refinement.mode), revision: randomUUID() },
+      };
+    },
+  );
+}
+
+async function workOn(
+  run: Run, changes: Partial<Run>, agent: "planAgent" | "ticketAgent",
+  prompt: (run: Run) => string, finish: (answer: Answer) => Partial<Run>,
+): Promise<void> {
   const stop = new AbortController();
   const timeout = AbortSignal.timeout(LONGEST_PLAN_MINUTES * 60_000);
   const work = { stop, activity: [] as string[] };
   working.set(run.id, work);
-  const history = refine ? { ticketHistory: ticketHistory(run) } : {};
-  update(run, { ...history, ...changes, status: refine ? "refining" : "planning", problem: null, planStartedAt: now(), planEndedAt: null });
+  update(run, { ...changes, problem: null, planStartedAt: now(), planEndedAt: null });
   try {
     const answer = await ask({
       folder: run.repo,
-      agent: refine ? run.ticketAgent : run.planAgent,
-      prompt: refine ? refinementPrompt(run) : promptFor(run),
+      agent: run[agent],
+      prompt: prompt(run),
       signal: AbortSignal.any([stop.signal, timeout]),
       onActivity(text) {
         work.activity.push(text);
@@ -105,14 +138,7 @@ async function plan(run: Run, changes: Partial<Run> = {}, refine = false): Promi
       },
     });
     const costUsd = run.costUsd === null || answer.costUsd === null ? null : run.costUsd + answer.costUsd;
-    const result: Partial<Run> = refine
-      ? {
-          status: "refinement",
-          ticketHistory: remember(run.ticketHistory ?? [], run.title, run.refinement!.draft),
-          refinement: { ...run.refinement!, ...readRefinement(answer.text, run.refinement!.mode) },
-        }
-      : { status: "waiting", plan: answer.text };
-    update(run, { ...result, planEndedAt: now(), costUsd });
+    update(run, { ...finish(answer), planEndedAt: now(), costUsd });
   } catch (error) {
     if (stop.signal.aborted) stopped(run, "You stopped it.");
     else if (timeout.aborted) stopped(run, `It took longer than ${LONGEST_PLAN_MINUTES} minutes, so it was stopped.`);
@@ -139,47 +165,45 @@ function promptFor(run: Run): string {
 const actions: Record<string, { from: Run["status"] | Run["status"][]; apply: (run: Run, body: Record<string, unknown>) => void }> = {
   answer: {
     from: "refinement",
-    apply(run, { answers, round, agent }) {
-      const { questions, rounds, draft } = run.refinement!;
-      if (round !== rounds.length || !questions.length) throw new Problem("These questions have moved on.");
+    apply(run, { answers, revision, agent }) {
+      const refinement = run.refinement!;
+      const { questions, rounds } = refinement;
+      if (revision !== refinement.revision || !questions.length) throw new Problem("These questions have moved on.");
       if (!Array.isArray(answers) || answers.length !== questions.length ||
           !answers.every((answer) => typeof answer === "string" && answer.trim()))
         throw new Problem("Answer each question first.");
-      void plan(run, {
+      void refineTicket(run, {
         ticketAgent: agentSelection(agent, run.ticketAgent),
-        refinement: { ...run.refinement, draft, questions: [], rounds: [...rounds, { questions, answers: answers.map((answer) => answer.trim()) }] },
-      }, true);
+        refinement: { ...refinement, questions: [], rounds: [...rounds, { questions, answers: answers.map((answer) => answer.trim()) }] },
+      });
     },
   },
   retryRefinement: {
     from: "refinement",
     apply(run, { agent }) {
       if (!run.problem) throw new Problem("There is no failed round to retry.");
-      void plan(run, { ticketAgent: agentSelection(agent, run.ticketAgent) }, true);
+      void refineTicket(run, { ticketAgent: agentSelection(agent, run.ticketAgent) });
     },
   },
   finishRefinement: {
     from: "refinement",
     apply(run, { title, ticket, agent }) {
-      if (typeof title !== "string" || !title.trim()) throw new Problem("Enter a title first.");
-      if (typeof ticket !== "string" || !ticket.trim()) throw new Problem("Enter the ticket first.");
-      const history = remember(ticketHistory(run), title.trim(), ticket.trim());
+      const draft = readTicket(title, ticket);
       void plan(run, {
-        title: title.trim(), ticket: ticket.trim(), plan: null, approvedAt: null, notes: [],
-        ticketHistory: history, planAgent: agentSelection(agent, run.planAgent),
+        ...draft, plan: null, approvedAt: null, notes: [],
+        ticketHistory: remember(ticketHistory(run), draft.title, draft.ticket),
+        planAgent: agentSelection(agent, run.planAgent),
       });
     },
   },
   reopenRefinement: {
     from: ["refinement", "waiting", "approved", "failed"],
     apply(run, { title, ticket, agent }) {
-      if (typeof title !== "string" || !title.trim()) throw new Problem("Enter a title first.");
-      if (typeof ticket !== "string" || !ticket.trim()) throw new Problem("Enter the ticket first.");
-      const draft = ticket.trim();
-      void plan(run, {
-        title: title.trim(), ticketAgent: agentSelection(agent, run.ticketAgent),
-        refinement: { mode: "interview", source: draft, draft, questions: [], rounds: [] },
-      }, true);
+      const draft = readTicket(title, ticket);
+      void refineTicket(run, {
+        title: draft.title, ticketAgent: agentSelection(agent, run.ticketAgent),
+        refinement: newRefinement(draft.ticket, "interview"),
+      });
     },
   },
   restoreTicket: {
@@ -192,7 +216,7 @@ const actions: Record<string, { from: Run["status"] | Run["status"][]; apply: (r
         history = remember(history, title.trim(), ticket.trim());
       update(run, {
         title: saved.title, ticketHistory: history, status: "refinement", problem: null,
-        refinement: { draft: saved.ticket, source: saved.ticket, questions: [], rounds: [] },
+        refinement: newRefinement(saved.ticket),
       });
     },
   },
@@ -200,17 +224,15 @@ const actions: Record<string, { from: Run["status"] | Run["status"][]; apply: (r
   edit: {
     from: ["waiting", "approved", "failed"],
     apply(run, { title, ticket, agent }) {
-      if (typeof title !== "string" || !title.trim()) throw new Problem("Enter a title first.");
-      if (typeof ticket !== "string" || !ticket.trim()) throw new Problem("Enter the ticket first.");
-      if (run.ticket === ticket.trim()) {
-        if (run.title !== title.trim()) update(run, { title: title.trim(), ticketHistory: ticketHistory(run) });
+      const draft = readTicket(title, ticket);
+      if (run.ticket === draft.ticket) {
+        if (run.title !== draft.title) update(run, { title: draft.title, ticketHistory: ticketHistory(run) });
         return;
       }
-      const draft = ticket.trim();
-      void plan(run, {
-        title: title.trim(), ticketAgent: agentSelection(agent, run.ticketAgent),
-        refinement: { mode: "direct", source: draft, draft, questions: [], rounds: [] },
-      }, true);
+      void refineTicket(run, {
+        title: draft.title, ticketAgent: agentSelection(agent, run.ticketAgent),
+        refinement: newRefinement(draft.ticket, "direct"),
+      });
     },
   },
   editPlan: {
@@ -327,14 +349,17 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     model: configuredModel(),
     harnesses: Object.entries(harnesses).map(([id, { label, icon }]) => ({ id, label, icon })),
   });
-  const catalog = path.match(/^\/api\/models\/([a-z0-9-]+)$/)?.[1];
-  if (request.method === "GET" && catalog && Object.hasOwn(harnesses, catalog)) {
-    const harness = harnesses[catalog as AgentSelection["harness"]];
+  const [, lookup, id] = path.match(/^\/api\/(models|usage)\/([a-z0-9-]+)$/) ?? [];
+  if (request.method === "GET" && id && Object.hasOwn(harnesses, id)) {
+    const site = request.headers["sec-fetch-site"];
+    if ((site && site !== "same-origin") || (request.headers.origin && request.headers.origin !== `http://${request.headers.host}`))
+      return void send(403, { problem: "Open the factory's own page to use it." });
+    const harness = harnesses[id as AgentSelection["harness"]];
     response.setHeader("Cache-Control", "no-store");
     try {
-      return void send(200, { models: await harness.models() });
+      return void send(200, lookup === "models" ? { models: await harness.models() } : await harness.usage());
     } catch {
-      return void send(503, { problem: `Could not load ${harness.label} models. Check the installation and sign-in.` });
+      return void send(503, { problem: `Could not load ${harness.label} ${lookup}. Check the installation and sign-in.` });
     }
   }
   if (request.method === "GET" && path === "/api/events") {
@@ -346,7 +371,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   if (request.method === "POST") {
     const body = await readBody(request);
     if (path === "/api/runs") {
-      const run = await start(body.repo, body.ticket, body.title, body.refine, body.agent, body.planAgent);
+      const run = await start(body);
       return void send(201, { id: run.id });
     }
     const [, id = "", name = ""] = path.match(/^\/api\/runs\/([\w-]+)\/(\w+)$/) ?? [];

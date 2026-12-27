@@ -16,6 +16,8 @@ This opens http://localhost:4400. To use another port, run `PORT=4401 npm start`
 
 Choose Claude Code or Codex separately for ticket refinement and planning. Both model pickers load their catalogs from the installed CLI. After updating either CLI, return to the factory tab or reload the page to see the refreshed list. Claude Code may list the latest model in a family under an alias such as `opus`. The factory shows the model name reported by the CLI and saves the alias, so it follows the CLI's selection as the alias changes.
 
+Account usage shows the percentage used and local reset time for each agent's five-hour and seven-day limits. The factory asks the signed-in CLIs for these limits without sending a prompt. Windows that the installed CLI or account does not report appear as unavailable.
+
 ## Good to know
 
 - **Planning uses read-only access.** Claude Code is limited to reading and searching the chosen repo. Codex starts in that repo and can run commands in its read-only sandbox, which may allow reads outside the repo. Both agents can read ignored files such as `.env`.
@@ -34,7 +36,7 @@ Choose Claude Code or Codex separately for ticket refinement and planning. Both 
 
 Run the tests with `npm test`. They use a stand-in agent, so they cost nothing.
 
-To add a harness, register its runner, model catalog, and model ID validation in `agent.ts`. The factory builds both agent pickers from that registry. A harness can expose models from multiple providers by returning display names and model IDs that its runner can resolve.
+To add a harness, register its runner, model catalog, model ID validation, and account usage lookup in `agent.ts`. The factory builds both agent pickers from that registry. A harness can expose models from multiple providers by returning display names and model IDs that its runner can resolve.
 
 ## Phases
 
