@@ -77,8 +77,8 @@ code { font: 0.9em/1.5 ui-monospace, monospace; }
 #runs strong { font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
 #runs small { grid-column: 2; color: var(--soft); font-size: 0.85rem; }
 .lamp { width: 0.75rem; height: 0.75rem; margin-top: 0.3rem; border-radius: 50%; border: 2px solid var(--edge); }
-.lamp.planning { border-color: var(--machine); }
-.lamp.waiting { background: var(--signal); border-color: light-dark(var(--on-signal), var(--signal)); }
+.lamp.planning, .lamp.refining { border-color: var(--machine); }
+.lamp.waiting, .lamp.refinement { background: var(--signal); border-color: light-dark(var(--on-signal), var(--signal)); }
 .lamp.approved { background: var(--machine); border-color: var(--machine); }
 .lamp.failed { background: var(--fault); border-color: var(--fault); border-radius: 0; }
 
@@ -166,9 +166,13 @@ details pre { margin: 0.5rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere
 /* Forms */
 form { display: grid; gap: 1.5rem; max-width: 46rem; margin-top: 2rem; }
 .field { display: grid; gap: 0.35rem; }
+.agent-fields { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-block: 0.75rem; }
+.model-select { position: relative; }
+.model-select img { position: absolute; inset-inline-start: 0.75rem; top: 50%; transform: translateY(-50%); pointer-events: none; }
+.model-select select { padding-inline-start: 2.25rem; }
 label { font: 700 1.1rem/1.4 var(--din); }
 .hint { margin: 0; color: var(--soft); font-size: 0.95rem; }
-input, textarea {
+input, textarea, select {
   width: 100%;
   padding: 0.65rem 0.75rem;
   border: 2px solid var(--edge);

@@ -2,13 +2,29 @@
 import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+export type RefinementQuestion = { question: string; suggestion: string };
+export const claudeModels = ["", "opus", "sonnet", "haiku", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"] as const;
+export type AgentSelection = { harness: "claude"; model: (typeof claudeModels)[number] };
+export type TicketVersion = { title: string; ticket: string; savedAt: string };
+export type Refinement = {
+  mode?: "interview" | "direct";
+  source?: string;
+  questions: RefinementQuestion[];
+  rounds: { questions: RefinementQuestion[]; answers: string[] }[];
+  draft: string;
+};
+
 export type Run = {
   id: string;
   title: string;
   repo: string;
   ticket: string;
   /** Only `waiting` needs a person. `failed` means there is no plan to show. */
-  status: "planning" | "waiting" | "approved" | "failed";
+  status: "planning" | "waiting" | "approved" | "failed" | "refining" | "refinement";
+  refinement?: Refinement;
+  ticketHistory?: TicketVersion[];
+  ticketAgent?: AgentSelection;
+  planAgent?: AgentSelection;
   plan: string | null;
   /** The changes a person asked for, oldest first. */
   notes: string[];

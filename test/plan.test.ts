@@ -23,6 +23,16 @@ const say = (event) => console.log(JSON.stringify(event));
 say({ type: "assistant", message: { content: [{ type: "tool_use", name: "Read", input: { file_path: process.cwd() + "/a.txt" } }] } });
 if (prompt.includes("BE SLOW")) await new Promise((r) => setTimeout(r, 60_000));
 if (prompt.includes("BREAK")) { console.error("the model is overloaded"); process.exit(1); }
+if (prompt.startsWith("Help the person refine")) {
+  const answered = prompt.includes('"answers":["Only admins"]');
+  const direct = prompt.includes("Mode: direct.");
+  const result = JSON.stringify({
+    draft: direct ? "## Summary\\nAdd an export." : answered ? "Only admins can export." : "Add an export.",
+    questions: answered || direct ? [] : [{ question: "Who can export?", suggestion: "Only admins" }],
+  });
+  say({ type: "result", subtype: "success", is_error: false, result, total_cost_usd: 0.25 });
+  process.exit(0);
+}
 const changed = prompt.includes("<reply>");
 say({ type: "result", subtype: "success", is_error: false, result: changed ? "## Goal\\nSecond plan" : "## Goal\\nFirst plan", ...(prompt.includes("NO COST") ? {} : { total_cost_usd: 0.25 }) });
 `;
@@ -121,6 +131,78 @@ test("only lets the agent read inside the repo, and ignores the repo's own setti
   assert.equal(args[args.indexOf("--setting-sources") + 1], "user");
   assert.match(args[args.indexOf("--settings") + 1], /"blockReadsOutsideWorkingDirectories":true/);
   assert.equal(cwd, repo);
+});
+
+test("refines a ticket in rounds and plans from the person's edited draft", async () => {
+  const created = await post("/api/runs", { repo, title: "Export", ticket: "Add export", refine: true });
+  assert.equal(created.status, 201);
+  const { id } = await read(created);
+  const first = await reaches(id, "refinement");
+  assert.equal(first.refinement?.questions[0]?.suggestion, "Only admins");
+  assert.equal(first.plan, null);
+  assert.equal((await post(`/api/runs/${id}/answer`, { round: 0, answers: ["Only admins"] })).status, 200);
+  const second = await reaches(id, "refinement");
+  assert.deepEqual(second.refinement?.questions, []);
+  assert.equal(second.refinement?.draft, "Only admins can export.");
+  assert.equal((await post(`/api/runs/${id}/finishRefinement`, {
+    title: "CSV export", ticket: "Only admins can export CSV.",
+  })).status, 200);
+  const planned = await reaches(id, "waiting");
+  assert.equal(planned.title, "CSV export");
+  assert.equal(planned.ticket, "Only admins can export CSV.");
+  assert.match(asked().at(-1).prompt, /<ticket>\nOnly admins can export CSV\./);
+  assert.equal((await post(`/api/runs/${id}/reopenRefinement`, {
+    title: planned.title, ticket: planned.ticket,
+  })).status, 200);
+  const reopened = await reaches(id, "refinement");
+  assert.equal(reopened.refinement?.source, planned.ticket);
+  assert.equal(reopened.refinement?.questions.length, 1);
+});
+
+test("drafts a ticket without questions and waits for the planning checkpoint", async () => {
+  const created = await post("/api/runs", { repo, title: "Export", ticket: "Add export", refine: "direct" });
+  assert.equal(created.status, 201);
+  const { id } = await read(created);
+  const run = await reaches(id, "refinement");
+  assert.deepEqual(run.refinement?.questions, []);
+  assert.match(run.refinement!.draft, /^## Summary/);
+  assert.equal(run.plan, null);
+});
+
+test("keeps restorable ticket versions and uses the selected model for each phase", async () => {
+  const created = await post("/api/runs", {
+    repo, title: "Export", ticket: "Original idea", refine: "direct", agent: { harness: "claude", model: "claude-opus-5-6" },
+    planAgent: { harness: "claude", model: "claude-sonnet-5-6" },
+  });
+  const { id } = await read(created);
+  const path = `/api/runs/${id}`;
+  const modelUsed = () => {
+    const { args } = asked().at(-1);
+    return args[args.indexOf("--model") + 1];
+  };
+  const first = await reaches(id, "refinement");
+  assert.equal(modelUsed(), "claude-opus-5-6");
+  assert.equal((await post(`${path}/finishRefinement`, {
+    title: "Export", ticket: first.refinement!.draft,
+  })).status, 200);
+  const planned = await reaches(id, "waiting");
+  assert.equal(modelUsed(), "claude-sonnet-5-6");
+  assert.equal((await post(`${path}/edit`, {
+    title: "New export", ticket: "Revised idea", agent: { harness: "claude", model: "haiku" },
+  })).status, 200);
+  const revised = await reaches(id, "refinement");
+  assert.equal(modelUsed(), "haiku");
+  const version = revised.ticketHistory!.findIndex(({ ticket }) => ticket === "Original idea");
+  assert.ok(version >= 0);
+  assert.ok(revised.ticketHistory!.some(({ ticket }) => ticket === "Revised idea"));
+  const requests = asked().length;
+  assert.equal((await post(`${path}/restoreTicket`, { version })).status, 200);
+  const restored = await until(id, (run) => run.refinement?.draft === "Original idea");
+  assert.equal(restored.title, "Export");
+  assert.equal(restored.ticket, planned.ticket);
+  assert.equal(restored.planAgent?.model, "claude-sonnet-5-6");
+  assert.equal(restored.ticketAgent?.model, "haiku");
+  assert.equal(asked().length, requests);
 });
 
 test("shows what went wrong, and can try again", async () => {

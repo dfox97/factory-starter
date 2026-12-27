@@ -5,13 +5,21 @@ let repos = [];
 const drafts = {}; // Text typed but not sent yet, so that redrawing never loses it.
 const ticketEdits = {};
 const planEdits = {};
+const refinementEdits = {};
+const agentEdits = {};
+let intakeReady = false;
 const lastDrawn = {};
 let justApproved = null;
 
 const $ = (id) => document.getElementById(id);
 const chosen = () => runs.find((run) => run.id === location.hash.slice(1));
+const defaultAgent = () => ({ harness: "claude", model: "" });
+const agentFor = (run, phase) =>
+  (agentEdits[run.id + phase] ??= { ...(run[phase + "Agent"] ?? defaultAgent()) });
 
 const statusText = {
+  refining: "Refining the ticket",
+  refinement: "Review the ticket",
   planning: "Writing the plan",
   waiting: "Waiting for you",
   approved: "Plan approved",
@@ -65,6 +73,7 @@ events.onmessage = ({ data }) => {
   $("offline").hidden = true;
   for (const run of runs) {
     const old = before?.find(({ id }) => id === run.id);
+    if (run.status === "refining" && old?.status !== "refining") delete refinementEdits[run.id];
     if (old && old.status !== run.status) $("announce").textContent = `${run.title}: ${statusText[run.status]}`;
   }
   draw();
@@ -86,7 +95,7 @@ function redraw(id, shows, build) {
 function draw() {
   if (!runs) return;
   const run = chosen();
-  const waiting = runs.filter(({ status }) => status === "waiting").length;
+  const waiting = runs.filter(({ status }) => status === "waiting" || status === "refinement").length;
   document.title = waiting ? `${waiting} waiting for you - Factory` : "Factory";
   redraw("runs", [run?.id, runs.map(({ id, title, status }) => [id, title, status])], drawList);
   redraw("sheet", run ?? "new", () => (run ? drawRun(run) : drawNewRun()));
@@ -106,12 +115,38 @@ function drawList() {
 }
 
 function drawNewRun() {
-  const draft = (drafts.new ??= { repo: runs[0]?.repo ?? "", title: "", ticket: "" });
-  const submit = doing(async () => {
-    const { id } = await post("/api/runs", draft);
-    drafts.new = { repo: draft.repo, title: "", ticket: "" };
+  const draft = (drafts.new ??= { repo: runs[0]?.repo ?? "", title: "", ticket: "", agent: defaultAgent(), planAgent: defaultAgent() });
+  const showChoice = (show) => {
+    intakeReady = show;
+    lastDrawn.sheet = null;
+    draw();
+  };
+  const submit = doing(async (event) => {
+    if (!intakeReady) {
+      showChoice(true);
+      $("refinement-choice")?.focus();
+      return;
+    }
+    const { id } = await post("/api/runs", { ...draft, refine: event.submitter?.value === "direct" ? "direct" : "interview" });
+    drafts.new = { repo: draft.repo, title: "", ticket: "", agent: defaultAgent(), planAgent: defaultAgent() };
+    intakeReady = false;
     location.hash = id;
   });
+  if (intakeReady) {
+    return [
+      el("h2", { id: "refinement-choice", tabIndex: -1 }, "Refine and plan"),
+      el("p", { className: "where" }, draft.title),
+      el(
+        "form",
+        { onsubmit: submit },
+        el("p", {}, "Would you like to answer questions before reviewing the ticket draft?"),
+        agentFields("ticket", "Ticket", draft.agent),
+        el("button", { className: "button", value: "interview" }, "Ask me questions"),
+        el("button", { className: "button quiet", value: "direct" }, "Draft the ticket"),
+        el("button", { className: "button quiet", type: "button", onclick: () => showChoice(false) }, "Back to idea"),
+      ),
+    ];
+  }
   return [
     el("h2", {}, "What needs doing?"),
     el(
@@ -126,7 +161,11 @@ function drawNewRun() {
         el("p", { className: "hint" }, "A Git repo on this machine. Planning only reads it."),
       ),
       ticketFields(draft, (field, value) => (draft[field] = value)),
-      el("button", { className: "button" }, "Write the plan"),
+      el("div", { className: "agent-fields" },
+        modelField("ticket", "Ticket model", draft.agent),
+        modelField("plan", "Planning model", draft.planAgent),
+      ),
+      el("button", { className: "button" }, "Refine and plan"),
     ),
   ];
 }
@@ -135,9 +174,78 @@ function drawRun(run) {
   return [
     el("h2", {}, run.title),
     el("p", { className: "where" }, run.repo),
-    drawStations(run),
-    run.status === "planning" ? drawPlanning(run) : run.plan ? drawPlan(run) : drawFailed(run),
+    ...(run.status === "refining" || run.status === "refinement"
+      ? [run.status === "refining" ? drawPlanning(run) : drawRefinement(run)]
+      : [drawStations(run), run.status === "planning" ? drawPlanning(run) : run.plan ? drawPlan(run) : drawFailed(run)]),
   ];
+}
+
+function drawRefinement(run) {
+  const { questions, rounds, draft } = run.refinement;
+  const ticketAgent = agentFor(run, "ticket");
+  const planAgent = agentFor(run, "plan");
+  const edits = (refinementEdits[run.id] ??= { title: run.title, ticket: draft, source: draft, round: -1, answers: [] });
+  if (edits.source !== draft) {
+    edits.ticket = draft;
+    edits.source = draft;
+  }
+  if (edits.round !== rounds.length) {
+    edits.answers = questions.map(() => "");
+    edits.round = rounds.length;
+  }
+  const submitAnswers = doing(async () => {
+    await post(`/api/runs/${run.id}/answer`, { answers: edits.answers, round: rounds.length, agent: ticketAgent });
+  });
+  const submitTicket = doing((event) => {
+    const action = event.submitter?.value === "refine" ? "reopenRefinement" : "finishRefinement";
+    return post(`/api/runs/${run.id}/${action}`, {
+      title: edits.title, ticket: edits.ticket, agent: action === "reopenRefinement" ? ticketAgent : planAgent,
+    });
+  });
+  return el(
+    "section",
+    {},
+    drawTicketHistory(run, edits),
+    agentFields("ticket", "Ticket", ticketAgent),
+    run.problem && el("p", { className: "problem", role: "alert" }, run.problem),
+    run.problem && el("button", {
+      className: "button quiet",
+      onclick: doing(() => post(`/api/runs/${run.id}/retryRefinement`, { agent: ticketAgent })),
+    }, "Retry refinement"),
+    questions.length > 0 && el(
+      "form",
+      { onsubmit: submitAnswers },
+      el("h3", {}, "Questions"),
+      questions.map(({ question, suggestion }, index) => {
+        const id = `answer-${index}`;
+        const answer = el("textarea", {
+          id, rows: 2, required: true, value: edits.answers[index] ?? "",
+          oninput: (e) => (edits.answers[index] = e.target.value),
+        });
+        return el(
+          "div",
+          { className: "field" },
+          el("label", { htmlFor: id }, question),
+          el("p", { className: "hint" }, suggestion),
+          el("button", {
+            type: "button", className: "button quiet",
+            onclick: () => { answer.value = edits.answers[index] = suggestion; },
+          }, "Use suggested answer"),
+          answer,
+        );
+      }),
+      el("button", { className: "button" }, "Send answers"),
+    ),
+    el(
+      "form",
+      { onsubmit: submitTicket },
+      el("h3", {}, "Ticket draft"),
+      ticketFields(edits, (field, value) => (edits[field] = value)),
+      agentFields("plan", "Planning", planAgent),
+      el("button", { className: "button", value: "plan" }, "Write the plan"),
+      el("button", { className: "button quiet", value: "refine" }, "Refine again"),
+    ),
+  );
 }
 
 function drawStations(run) {
@@ -180,6 +288,7 @@ function drawPlanning(run) {
 }
 
 function drawFailed(run) {
+  const agent = agentFor(run, "plan");
   return el(
     "div",
     { className: "work" },
@@ -187,8 +296,10 @@ function drawFailed(run) {
     el(
       "div",
       { className: "desk" },
-      el("button", { id: "retry", className: "button", onclick: doing(() => post(`/api/runs/${run.id}/retry`)) }, "Try again"),
+      agentFields("plan", "Planning", agent),
+      el("button", { id: "retry", className: "button", onclick: doing(() => post(`/api/runs/${run.id}/retry`, { agent })) }, "Try again"),
       drawTicket(run),
+      drawTicketHistory(run),
     ),
   );
 }
@@ -219,6 +330,7 @@ function drawPlan(run) {
         fact("Cost", run.costUsd === null ? "Not measured" : `$${run.costUsd.toFixed(2)}`),
       ),
       drawTicket(run),
+      drawTicketHistory(run),
       run.notes.length > 0 &&
         el("details", {}, el("summary", {}, "Changes you asked for"), run.notes.map((note) => el("pre", {}, note))),
     ),
@@ -256,6 +368,7 @@ function drawPlanEditor(run) {
 }
 
 function drawDecision(run) {
+  const agent = agentFor(run, "plan");
   // After a failed change, the request is put back so that it can be sent again.
   const draft = (drafts[run.id] ??= { note: run.problem ? (run.notes.at(-1) ?? "") : "" });
   const send = el("button", {
@@ -263,7 +376,7 @@ function drawDecision(run) {
     className: "button quiet",
     disabled: !draft.note.trim(),
     onclick: doing(async () => {
-      await post(`/api/runs/${run.id}/change`, draft);
+      await post(`/api/runs/${run.id}/change`, { ...draft, agent });
       delete drafts[run.id];
     }),
   }, "Ask for changes");
@@ -287,6 +400,7 @@ function drawDecision(run) {
       el("textarea", { id: "note", rows: 5, value: draft.note, oninput: typed }),
       el("p", { className: "hint" }, "Answer its questions here too."),
     ),
+    agentFields("plan", "Planning", agent),
     send,
   );
 }
@@ -296,6 +410,64 @@ function drawStamp(run) {
   justApproved = null;
   const day = new Date(run.approvedAt).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" });
   return el("p", { className: `stamp${fresh ? " fresh" : ""}` }, "Approved", el("small", {}, day));
+}
+
+function agentFields(id, phase, agent) {
+  return el(
+    "div",
+    { className: "agent-fields" },
+    el("div", { className: "field" },
+      el("label", { htmlFor: `${id}-harness` }, `${phase} agent`),
+      el("select", { id: `${id}-harness`, onchange: (e) => (agent.harness = e.target.value) },
+        el("option", { value: "claude" }, "Claude Code")),
+    ),
+    modelField(id, `${phase} model`, agent),
+  );
+}
+
+function modelField(id, label, agent) {
+  const models = [
+    ["", "Claude default"],
+    ["claude-opus-5-6", "Opus 5.6"],
+    ["claude-sonnet-5-6", "Sonnet 5.6"],
+    ["claude-haiku-5-5", "Haiku 5.5"],
+  ];
+  const aliases = { opus: "Opus", sonnet: "Sonnet", haiku: "Haiku" };
+  if (Object.hasOwn(aliases, agent.model)) models.push([agent.model, `${aliases[agent.model]} (auto)`]);
+  return el(
+    "div",
+    { className: "field" },
+    el("label", { htmlFor: `${id}-model` }, label),
+    el("div", { className: "model-select" },
+      el("img", { src: "/claude.svg", alt: "", width: 16, height: 16 }),
+      el("select", { id: `${id}-model`, onchange: (e) => (agent.model = e.target.value) },
+        models.map(([value, name]) => el("option", { value, selected: value === agent.model }, name)))),
+  );
+}
+
+function drawTicketHistory(run, draft) {
+  const history = run.ticketHistory ?? [];
+  if (!history.length) return null;
+  return el(
+    "details",
+    {},
+    el("summary", {}, "Ticket history"),
+    history.map(({ title, ticket, savedAt }, index) => el(
+      "details",
+      {},
+      el("summary", {}, `Version ${index + 1} · ${title} · ${new Date(savedAt).toLocaleString()}`),
+      el("pre", {}, ticket),
+      el("button", {
+        className: "button quiet",
+        onclick: doing(async () => {
+          await post(`/api/runs/${run.id}/restoreTicket`, { title: draft?.title, ticket: draft?.ticket, version: index });
+          delete refinementEdits[run.id];
+          lastDrawn.sheet = null;
+          draw();
+        }),
+      }, "Restore as draft"),
+    )).reverse(),
+  );
 }
 
 function ticketFields(values, change) {
@@ -316,13 +488,15 @@ function ticketFields(values, change) {
 }
 
 function drawTicket(run) {
-  if (run.status === "planning") {
+  if (run.status === "planning" || run.status === "refining") {
     return el("details", {}, el("summary", {}, "Ticket"), el("pre", {}, run.ticket));
   }
   const draft = ticketEdits[run.id] ?? { title: run.title, ticket: run.ticket };
+  const agent = agentFor(run, "ticket");
   const id = `edit-${run.id}`;
-  const submit = doing(async () => {
-    await post(`/api/runs/${run.id}/edit`, draft);
+  const submit = doing(async (event) => {
+    const action = event.submitter?.value === "refine" ? "reopenRefinement" : "edit";
+    await post(`/api/runs/${run.id}/${action}`, { ...draft, agent });
     delete ticketEdits[run.id];
     if (draft.ticket.trim() !== run.ticket) delete drafts[run.id];
     const editor = $(id);
@@ -339,8 +513,10 @@ function drawTicket(run) {
         draft[field] = value;
         ticketEdits[run.id] = draft;
       }),
-      el("p", { className: "hint" }, "Changing the ticket writes a fresh plan for approval."),
+      agentFields("ticket", "Ticket", agent),
+      el("p", { className: "hint" }, "Changing the ticket opens a new draft for review before planning."),
       el("button", { className: "button quiet" }, "Save ticket"),
+      el("button", { className: "button quiet", value: "refine" }, "Refine ticket again"),
     ),
   );
 }

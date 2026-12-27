@@ -3,11 +3,13 @@
 import { spawn } from "node:child_process";
 import { relative } from "node:path";
 import { createInterface } from "node:readline";
+import type { AgentSelection } from "./runs.ts";
 
 export type Question = {
   folder: string;
   prompt: string;
   signal: AbortSignal;
+  agent?: AgentSelection;
   /** Called with a short line of text whenever the agent does something. */
   onActivity: (text: string) => void;
 };
@@ -15,7 +17,8 @@ export type Question = {
 /** `costUsd` is null when the agent does not report it. */
 export type Answer = { text: string; costUsd: number | null };
 
-export function ask({ folder, prompt, signal, onActivity }: Question): Promise<Answer> {
+export function ask({ folder, prompt, signal, onActivity, agent }: Question): Promise<Answer> {
+  const model = agent?.model || process.env.FACTORY_MODEL;
   const args = [
     "--print",
     "--output-format", "stream-json", "--verbose",
@@ -28,7 +31,7 @@ export function ask({ folder, prompt, signal, onActivity }: Question): Promise<A
     "--strict-mcp-config",
     "--disable-slash-commands",
     "--no-session-persistence",
-    ...(process.env.FACTORY_MODEL ? ["--model", process.env.FACTORY_MODEL] : []),
+    ...(model ? ["--model", model] : []),
   ];
 
   return new Promise((resolve, reject) => {
