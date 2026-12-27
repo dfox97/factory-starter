@@ -1,0 +1,15 @@
+# Settings for the software factory. README.md explains how to use them.
+# check.sh reads this file line by line, so keep this layout and indentation.
+
+# How many times the builder may fix failed checks or blocking findings before it hands over.
+max_fix_rounds: 2
+
+# A reviewer called NAME is the file .claude/agents/review-NAME.md.
+#   mode   off = does not run, trial = reports but cannot block,
+#          on = critical and high findings block the pull request
+#   paths  git glob patterns. It runs when a changed file matches any of them.
+reviewers:
+  security:
+    mode: trial
+    paths:
+      - "**"
