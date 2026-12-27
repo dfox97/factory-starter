@@ -25,6 +25,7 @@ Copy `factory/`, the two skills, the `review-*.md` agents and `.claude/settings.
 
 - Add your build, test and lint commands to the list at the bottom of `check.sh`. Keep the "factory config" line.
 - Narrow the reviewers' `paths` in `factory.yaml` if you want to.
+- Start a new session. One that was already open may not find the reviewers.
 - Protect the default branch on GitHub and require a review. The settings file stops Claude Code running `gh pr merge`, but only GitHub can stop every route.
 
 **Models and tools.** No file names a model, and `check.sh` fails if one does, so the model you have selected does the work. The skills use the [Agent Skills](https://agentskills.io) format. An agent that does not look in `.claude/` can be told to follow the `SKILL.md` file. Read-only reviewers and the merge block are enforced by Claude Code, so set up the same limits in any other tool.
