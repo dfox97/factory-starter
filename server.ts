@@ -306,7 +306,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   const path = new URL(request.url ?? "/", "http://localhost").pathname;
   const page = pages[path];
   if (request.method === "GET" && page) {
-    const headers = { "content-type": `${page[1]}; charset=utf-8`, "content-security-policy": "default-src 'self'; img-src data:; frame-ancestors 'none'" };
+    const headers = { "content-type": `${page[1]}; charset=utf-8`, "content-security-policy": "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'" };
     return void response.writeHead(200, headers).end(readFileSync(join(HERE, "ui", page[0])));
   }
   if (request.method === "GET" && path === "/api/repos") return void send(200, suggestRepos());
