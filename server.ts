@@ -38,11 +38,12 @@ function stopped(run: Run, problem: string): void {
   update(run, { status, problem, planEndedAt: now(), costUsd: null });
 }
 
-async function start(repo: unknown, ticket: unknown): Promise<Run> {
+async function start(repo: unknown, ticket: unknown, title: unknown): Promise<Run> {
   if (typeof ticket !== "string" || !ticket.trim()) throw new Problem("Paste the ticket first.");
+  if (title !== undefined && (typeof title !== "string" || !title.trim())) throw new Problem("Enter a title first.");
   const run: Run = {
     id: `${now().replace(/[-:]|\.\d+/g, "")}-${randomBytes(2).toString("hex")}`,
-    title: titleOf(ticket),
+    title: typeof title === "string" ? title.trim() : titleOf(ticket),
     repo: await findRepo(repo),
     ticket: ticket.trim(),
     status: "planning",
@@ -60,12 +61,12 @@ async function start(repo: unknown, ticket: unknown): Promise<Run> {
   return run;
 }
 
-async function plan(run: Run): Promise<void> {
+async function plan(run: Run, changes: Partial<Run> = {}): Promise<void> {
   const stop = new AbortController();
   const timeout = AbortSignal.timeout(LONGEST_PLAN_MINUTES * 60_000);
   const work = { stop, activity: [] as string[] };
   working.set(run.id, work);
-  update(run, { status: "planning", problem: null, planStartedAt: now(), planEndedAt: null });
+  update(run, { ...changes, status: "planning", problem: null, planStartedAt: now(), planEndedAt: null });
   try {
     const answer = await ask({
       folder: run.repo,
@@ -101,8 +102,28 @@ function promptFor(run: Run): string {
 }
 
 /** What a person can do to a run, and the status it must have first. */
-const actions: Record<string, { from: Run["status"]; apply: (run: Run, body: { note?: unknown }) => void }> = {
+const actions: Record<string, { from: Run["status"] | Run["status"][]; apply: (run: Run, body: Record<string, unknown>) => void }> = {
   approve: { from: "waiting", apply: (run) => update(run, { status: "approved", problem: null, approvedAt: now() }) },
+  edit: {
+    from: ["waiting", "approved", "failed"],
+    apply(run, { title, ticket }) {
+      if (typeof title !== "string" || !title.trim()) throw new Problem("Enter a title first.");
+      if (typeof ticket !== "string" || !ticket.trim()) throw new Problem("Enter the ticket first.");
+      if (run.ticket === ticket.trim()) {
+        update(run, { title: title.trim() });
+        return;
+      }
+      void plan(run, { title: title.trim(), ticket: ticket.trim(), plan: null, approvedAt: null, notes: [] });
+    },
+  },
+  editPlan: {
+    from: ["waiting", "approved"],
+    apply(run, { plan }) {
+      if (typeof plan !== "string" || !plan.trim()) throw new Problem("Enter a plan first.");
+      if (plan.trim() === run.plan) return;
+      update(run, { plan: plan.trim(), status: "waiting", approvedAt: null, problem: null });
+    },
+  },
   change: {
     from: "waiting",
     apply(run, { note }) {
@@ -201,12 +222,12 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
   }
   if (request.method === "POST") {
     const body = await readBody(request);
-    if (path === "/api/runs") return void send(201, { id: (await start(body.repo, body.ticket)).id });
+    if (path === "/api/runs") return void send(201, { id: (await start(body.repo, body.ticket, body.title)).id });
     const [, id = "", name = ""] = path.match(/^\/api\/runs\/([\w-]+)\/(\w+)$/) ?? [];
     const run = runs.get(id);
     const action = Object.hasOwn(actions, name) ? actions[name] : undefined;
     if (run && action) {
-      if (run.status !== action.from) throw new Problem("This run has moved on since you opened it.");
+      if (![action.from].flat().includes(run.status)) throw new Problem("This run has moved on since you opened it.");
       action.apply(run, body);
       return void send(200, {});
     }

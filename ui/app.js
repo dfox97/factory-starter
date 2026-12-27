@@ -3,6 +3,8 @@
 let runs = null;
 let repos = [];
 const drafts = {}; // Text typed but not sent yet, so that redrawing never loses it.
+const ticketEdits = {};
+const planEdits = {};
 const lastDrawn = {};
 let justApproved = null;
 
@@ -104,10 +106,10 @@ function drawList() {
 }
 
 function drawNewRun() {
-  const draft = (drafts.new ??= { repo: runs[0]?.repo ?? "", ticket: "" });
+  const draft = (drafts.new ??= { repo: runs[0]?.repo ?? "", title: "", ticket: "" });
   const submit = doing(async () => {
     const { id } = await post("/api/runs", draft);
-    drafts.new = { repo: draft.repo, ticket: "" };
+    drafts.new = { repo: draft.repo, title: "", ticket: "" };
     location.hash = id;
   });
   return [
@@ -123,13 +125,7 @@ function drawNewRun() {
         el("datalist", { id: "repos" }, repos.map((value) => el("option", { value }))),
         el("p", { className: "hint" }, "A Git repo on this machine. Planning only reads it."),
       ),
-      el(
-        "div",
-        { className: "field" },
-        el("label", { htmlFor: "ticket" }, "Ticket"),
-        el("textarea", { id: "ticket", rows: 10, value: draft.ticket, required: true, oninput: (e) => (draft.ticket = e.target.value) }),
-        el("p", { className: "hint" }, "Paste it as it is. The first line becomes the title."),
-      ),
+      ticketFields(draft, (field, value) => (draft[field] = value)),
       el("button", { className: "button" }, "Write the plan"),
     ),
   ];
@@ -215,6 +211,7 @@ function drawPlan(run) {
       { className: "desk" },
       run.status === "approved" ? drawStamp(run) : drawDecision(run),
       copy,
+      drawPlanEditor(run),
       el(
         "dl",
         { className: "facts" },
@@ -224,6 +221,36 @@ function drawPlan(run) {
       drawTicket(run),
       run.notes.length > 0 &&
         el("details", {}, el("summary", {}, "Changes you asked for"), run.notes.map((note) => el("pre", {}, note))),
+    ),
+  );
+}
+
+function drawPlanEditor(run) {
+  const id = `edit-plan-${run.id}`;
+  const submit = doing(async (event) => {
+    const plan = event.currentTarget.elements.plan.value;
+    await post(`/api/runs/${run.id}/editPlan`, { plan });
+    delete planEdits[run.id];
+    const editor = $(id);
+    if (editor) editor.open = false;
+  });
+  return el(
+    "details",
+    { id, open: Object.hasOwn(planEdits, run.id) },
+    el("summary", {}, "Edit plan"),
+    el(
+      "form",
+      { onsubmit: submit },
+      el("label", { htmlFor: "plan-markdown" }, "Plan Markdown"),
+      el("textarea", {
+        id: "plan-markdown",
+        name: "plan",
+        rows: 16,
+        required: true,
+        value: planEdits[run.id] ?? run.plan,
+        oninput: (e) => (planEdits[run.id] = e.target.value),
+      }),
+      el("button", { className: "button quiet" }, "Save plan"),
     ),
   );
 }
@@ -271,7 +298,52 @@ function drawStamp(run) {
   return el("p", { className: `stamp${fresh ? " fresh" : ""}` }, "Approved", el("small", {}, day));
 }
 
-const drawTicket = (run) => el("details", {}, el("summary", {}, "Original ticket"), el("pre", {}, run.ticket));
+function ticketFields(values, change) {
+  return [
+    el(
+      "div",
+      { className: "field" },
+      el("label", { htmlFor: "title" }, "Title"),
+      el("input", { id: "title", value: values.title, required: true, oninput: (e) => change("title", e.target.value) }),
+    ),
+    el(
+      "div",
+      { className: "field" },
+      el("label", { htmlFor: "ticket" }, "Ticket"),
+      el("textarea", { id: "ticket", rows: 10, value: values.ticket, required: true, oninput: (e) => change("ticket", e.target.value) }),
+    ),
+  ];
+}
+
+function drawTicket(run) {
+  if (run.status === "planning") {
+    return el("details", {}, el("summary", {}, "Ticket"), el("pre", {}, run.ticket));
+  }
+  const draft = ticketEdits[run.id] ?? { title: run.title, ticket: run.ticket };
+  const id = `edit-${run.id}`;
+  const submit = doing(async () => {
+    await post(`/api/runs/${run.id}/edit`, draft);
+    delete ticketEdits[run.id];
+    if (draft.ticket.trim() !== run.ticket) delete drafts[run.id];
+    const editor = $(id);
+    if (editor) editor.open = false;
+  });
+  return el(
+    "details",
+    { id, open: Boolean(ticketEdits[run.id]) },
+    el("summary", {}, "Edit ticket"),
+    el(
+      "form",
+      { onsubmit: submit },
+      ticketFields(draft, (field, value) => {
+        draft[field] = value;
+        ticketEdits[run.id] = draft;
+      }),
+      el("p", { className: "hint" }, "Changing the ticket writes a fresh plan for approval."),
+      el("button", { className: "button quiet" }, "Save ticket"),
+    ),
+  );
+}
 const fact = (name, value) => [el("dt", {}, name), el("dd", {}, value)];
 
 // ---- Time
