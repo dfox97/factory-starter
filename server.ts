@@ -262,6 +262,18 @@ function suggestRepos(): string[] {
   return [...new Set([...used, ...nearby])];
 }
 
+function configuredModel(): string | null {
+  const override = process.env.FACTORY_MODEL || process.env.ANTHROPIC_MODEL || process.env.ANTHROPIC_DEFAULT_MODEL;
+  if (override) return override;
+  try {
+    const folder = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+    const { model } = JSON.parse(readFileSync(join(folder, "settings.json"), "utf8"));
+    return typeof model === "string" && model ? model : null;
+  } catch {
+    return null;
+  }
+}
+
 // ---- Web server
 
 const pages: Record<string, [file: string, type: string]> = {
@@ -310,6 +322,7 @@ async function handle(request: IncomingMessage, response: ServerResponse): Promi
     return void response.writeHead(200, headers).end(readFileSync(join(HERE, "ui", page[0])));
   }
   if (request.method === "GET" && path === "/api/repos") return void send(200, suggestRepos());
+  if (request.method === "GET" && path === "/api/model") return void send(200, { model: configuredModel() });
   if (request.method === "GET" && path === "/api/events") {
     response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
     response.write(`data: ${state()}\n\n`);

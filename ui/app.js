@@ -2,6 +2,7 @@
 
 let runs = null;
 let repos = [];
+let claudeDefault = "Claude Code settings";
 const drafts = {}; // Text typed but not sent yet, so that redrawing never loses it.
 const ticketEdits = {};
 const planEdits = {};
@@ -427,7 +428,7 @@ function agentFields(id, phase, agent) {
 
 function modelField(id, label, agent) {
   const models = [
-    ["", "Claude default"],
+    ["", `Claude default (${claudeDefault})`],
     ["claude-opus-5-6", "Opus 5.6"],
     ["claude-sonnet-5-6", "Sonnet 5.6"],
     ["claude-haiku-5-5", "Haiku 5.5"],
@@ -605,6 +606,17 @@ addEventListener("hashchange", () => {
   scrollTo(0, 0);
 });
 setInterval(tick, 1000);
-repos = await fetch("/api/repos").then((response) => response.json(), () => []);
+const [suggestions, configuration] = await Promise.all([
+  fetch("/api/repos").then((response) => response.json(), () => []),
+  fetch("/api/model").then((response) => response.ok ? response.json() : {}).catch(() => ({})),
+]);
+repos = suggestions;
+if (configuration.model) {
+  const model = configuration.model;
+  const [, family, major, minor] = model.match(/^(?:claude-)?(opus|sonnet|haiku)(?:-(\d+)(?:-(\d+))?)?$/i) ?? [];
+  claudeDefault = family
+    ? `${family[0].toUpperCase()}${family.slice(1)}${major ? ` ${major}${minor ? `.${minor}` : ""}` : ""}`
+    : model;
+}
 delete lastDrawn.sheet;
 draw();
